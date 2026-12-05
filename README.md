@@ -98,6 +98,11 @@ Tables are read by sending `read(cmd, id)` for id = 0, 1, 2… until the status 
 cargo test --lib   # protocol unit tests, no device needed
 ```
 
+### 🙏 Credits
+
+- UI design follows the settings window of [Pictogram Screen](REA.md): its color tokens, pill controls and sidebar layout, with light/dark following Windows
+- Fonts bundled under the SIL Open Font License: [Geist](assets/fonts/Geist-OFL.txt) and [IBM Plex Sans Thai](assets/fonts/IBMPlexSansThai-OFL.txt)
+
 ### 📜 License
 
 This project is licensed under the [MIT License](LICENSE).

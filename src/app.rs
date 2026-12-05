@@ -7,6 +7,7 @@ use crate::device::{self, Device, Snapshot};
 use crate::i18n::Lang;
 use crate::keymap::{self, ActionKind};
 use crate::profile::Profile;
+use crate::theme;
 use crate::protocol::{self, Key, KeyFunction, LightStep};
 
 const LAYERS: usize = 5;
@@ -59,7 +60,7 @@ enum CaptureTarget {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_fonts(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         let lang = cc
             .storage
             .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
@@ -301,31 +302,39 @@ impl eframe::App for App {
             self.confirm_close = true;
         }
 
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.state().is_none() {
-                self.waiting_screen(ui);
-                return;
-            }
-            ui.horizontal(|ui| {
-                for (tab, en, th) in [
-                    (Tab::Keys, "Keys", "ปุ่ม"),
-                    (Tab::Lighting, "Lighting", "ไฟ"),
-                    (Tab::Texts, "Texts & passwords", "ข้อความและรหัสผ่าน"),
-                    (Tab::Device, "Device", "อุปกรณ์"),
-                ] {
-                    ui.selectable_value(&mut self.tab, tab, RichText::new(self.lang.pick(en, th)).size(15.0));
+        let p = theme::palette(ui);
+        egui::Panel::left("sidebar")
+            .exact_size(232.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(egui::Margin { left: 18, right: 18, top: 30, bottom: 20 }))
+            .show(ui, |ui| self.sidebar(ui));
+        if self.state().is_some() {
+            egui::Panel::bottom("save_bar")
+                .frame(egui::Frame::new().fill(p.surface).inner_margin(egui::Margin::symmetric(40, 12)))
+                .show(ui, |ui| self.save_bar(ui));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.background))
+            .show(ui, |ui| {
+                if self.state().is_none() {
+                    self.waiting_screen(ui);
+                    return;
                 }
+                // Measured outside the scroll area, which otherwise keeps the
+                // previous frame's content width when the window narrows.
+                let content_width = (ui.available_width() - 80.0).clamp(200.0, 720.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 40, right: 40, top: 36, bottom: 48 }).show(ui, |ui| {
+                        ui.set_width(content_width);
+                        match self.tab {
+                            Tab::Keys => self.keys_tab(ui),
+                            Tab::Lighting => self.lighting_tab(ui),
+                            Tab::Texts => self.texts_tab(ui),
+                            Tab::Device => self.device_tab(ui),
+                        }
+                    });
+                });
             });
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
-                Tab::Keys => self.keys_tab(ui),
-                Tab::Lighting => self.lighting_tab(ui),
-                Tab::Texts => self.texts_tab(ui),
-                Tab::Device => self.device_tab(ui),
-            });
-        });
 
         if self.confirm_close {
             self.close_dialog(&ctx);
@@ -340,104 +349,129 @@ impl eframe::App for App {
 // ---------------------------------------------------------------- chrome --
 
 impl App {
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         ui.horizontal(|ui| {
-            ui.heading("KB1K Configurator");
-            if let Some(s) = self.state() {
-                ui.label(RichText::new(format!("· {}", s.name)).weak());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let other = match self.lang {
-                    Lang::En => (Lang::Th, "ไทย"),
-                    Lang::Th => (Lang::En, "English"),
-                };
-                if ui.button(other.1).clicked() {
-                    self.lang = other.0;
-                }
-                let ready = self.state().is_some();
-                ui.add_enabled_ui(ready, |ui| {
-                    ui.separator();
-                    if ui.button(self.t("Export…", "ส่งออก…")).clicked() {
-                        self.export_profile();
-                    }
-                    if ui.button(self.t("Import…", "นำเข้า…")).clicked() {
-                        self.import_profile();
-                    }
-                    if ui
-                        .button(self.t("Reload", "โหลดใหม่"))
-                        .on_hover_text(self.t("Read the current settings from the device", "อ่านค่าปัจจุบันจากอุปกรณ์"))
-                        .clicked()
-                    {
-                        self.reload();
-                    }
-                    let label = self.t("Save to device", "บันทึกลงอุปกรณ์");
-                    let save = if self.unsaved {
-                        egui::Button::new(RichText::new(format!("● {label}")).strong().color(Color32::WHITE))
-                            .fill(ui.visuals().selection.bg_fill)
-                    } else {
-                        egui::Button::new(label)
-                    };
-                    if ui
-                        .add(save)
-                        .on_hover_text(self.t(
-                            "Changes apply instantly; saving keeps them after unplugging.",
-                            "การแก้ไขมีผลทันที แต่ต้องบันทึกเพื่อให้คงอยู่หลังถอดสาย",
-                        ))
-                        .clicked()
-                    {
-                        self.save();
-                    }
-                });
+            ui.add_space(12.0);
+            theme::brand_glyph(ui);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("KB1K").font(theme::semibold(20.0)).color(p.foreground));
+                ui.label(RichText::new("Configurator").size(12.0).color(p.muted));
             });
         });
-        ui.add_space(4.0);
-    }
+        ui.add_space(24.0);
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (dot, text) = match &self.conn {
+        let ready = self.state().is_some();
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (tab, en, th) in [
+            (Tab::Keys, "Keys", "ปุ่ม"),
+            (Tab::Lighting, "Lighting", "ไฟ"),
+            (Tab::Texts, "Texts & passwords", "ข้อความและรหัสผ่าน"),
+            (Tab::Device, "Device", "อุปกรณ์"),
+        ] {
+            if theme::nav_item(ui, self.tab == tab, self.lang.pick(en, th), ready).clicked() {
+                self.tab = tab;
+                self.capture = None;
+            }
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let mut lang = self.lang;
+            if theme::segmented(ui, &mut lang, &[(Lang::En, "English".into()), (Lang::Th, "ไทย".into())]) {
+                self.lang = lang;
+            }
+            ui.add_space(10.0);
+            let (dot, title, detail) = match &self.conn {
                 Conn::Ready { state, .. } => (
-                    Color32::from_rgb(60, 180, 90),
+                    p.success,
+                    state.name.clone(),
                     format!("{} · firmware {}", self.t("Connected", "เชื่อมต่อแล้ว"), state.meta.version),
                 ),
-                Conn::Loading(_) => (Color32::from_rgb(230, 170, 40), self.t("Reading device…", "กำลังอ่านอุปกรณ์…").into()),
-                Conn::Searching { .. } => (Color32::GRAY, self.t("Not connected", "ยังไม่ได้เชื่อมต่อ").into()),
+                Conn::Loading(_) => (p.primary, "FiiO KB1K".into(), self.t("Reading device…", "กำลังอ่านอุปกรณ์…").into()),
+                Conn::Searching { .. } => (p.input_hover, "FiiO KB1K".into(), self.t("Not connected", "ยังไม่ได้เชื่อมต่อ").into()),
             };
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 5.0, dot);
-            ui.label(text);
-            if self.unsaved {
-                ui.separator();
-                ui.label(RichText::new(self.t("Unsaved changes", "มีการแก้ไขที่ยังไม่บันทึก")).color(ui.visuals().warn_fg_color));
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new(detail).size(12.0).color(p.muted));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, dot);
+                ui.label(RichText::new(title).size(13.0).color(p.foreground));
+            });
+        });
+    }
+
+    fn save_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            let recent = self.status.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(6));
+            let (text, color, dot) = match recent {
+                Some((msg, true, _)) => (msg.clone(), p.error, None),
+                Some((msg, false, _)) => (msg.clone(), p.muted, None),
+                None if self.unsaved => (
+                    self.t("Unsaved changes — active now, lost when unplugged", "ยังไม่ได้บันทึก — มีผลแล้ว แต่จะหายเมื่อถอดสาย").into(),
+                    p.muted,
+                    Some(p.primary),
+                ),
+                None => (self.t("All changes saved to the device", "บันทึกลงอุปกรณ์ครบแล้ว").into(), p.muted, None),
+            };
+            if recent.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
-            if let Some((msg, err, at)) = &self.status {
-                if at.elapsed() < Duration::from_secs(6) {
-                    ui.separator();
-                    let color = if *err { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-                    ui.label(RichText::new(msg).color(color));
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+            if let Some(dot) = dot {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 3.0, dot);
+            }
+            ui.label(RichText::new(text).size(13.0).color(color));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, self.t("Save to device", "บันทึกลงอุปกรณ์"), self.unsaved)
+                    .on_hover_text(self.t(
+                        "Changes apply instantly; saving keeps them after unplugging.",
+                        "การแก้ไขมีผลทันที แต่ต้องบันทึกเพื่อให้คงอยู่หลังถอดสาย",
+                    ))
+                    .clicked()
+                {
+                    self.save();
                 }
-            }
+                if theme::ghost_button(ui, self.t("Reload", "โหลดใหม่"))
+                    .on_hover_text(self.t("Read the current settings from the device", "อ่านค่าปัจจุบันจากอุปกรณ์"))
+                    .clicked()
+                {
+                    self.reload();
+                }
+                if theme::outline_button(ui, self.t("Export…", "ส่งออก…")).clicked() {
+                    self.export_profile();
+                }
+                if theme::outline_button(ui, self.t("Import…", "นำเข้า…")).clicked() {
+                    self.import_profile();
+                }
+            });
         });
     }
 
     fn waiting_screen(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
+            ui.add_space(ui.available_height() * 0.32);
             if matches!(self.conn, Conn::Loading(_)) {
                 ui.spinner();
-                ui.label(self.t("Reading settings from the device…", "กำลังอ่านค่าจากอุปกรณ์…"));
+                ui.label(RichText::new(self.t("Reading settings from the device…", "กำลังอ่านค่าจากอุปกรณ์…")).color(p.muted));
                 return;
             }
             ui.heading(self.t("Plug in your FiiO KB1K", "เสียบสาย FiiO KB1K"));
-            ui.label(self.t(
+            theme::hint(ui, self.t(
                 "Connect it with a USB cable. It will be detected automatically.",
                 "เชื่อมต่อด้วยสาย USB ระบบจะตรวจพบอัตโนมัติ",
             ));
             if let Conn::Searching { error: Some(e), .. } = &self.conn {
                 ui.add_space(8.0);
-                ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+                ui.label(RichText::new(e).size(13.0).color(p.error));
             }
         });
     }
@@ -446,21 +480,21 @@ impl App {
         let lang = self.lang;
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
-            ui.set_max_width(360.0);
-            ui.heading(lang.pick("Unsaved changes", "มีการแก้ไขที่ยังไม่บันทึก"));
-            ui.label(lang.pick(
+            ui.set_max_width(380.0);
+            ui.label(RichText::new(lang.pick("Unsaved changes", "มีการแก้ไขที่ยังไม่บันทึก")).font(theme::semibold(18.0)));
+            theme::hint(ui, lang.pick(
                 "Your changes are active now but will be lost when the device is unplugged.",
                 "การแก้ไขมีผลอยู่ตอนนี้ แต่จะหายไปเมื่อถอดสายอุปกรณ์",
             ));
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button(lang.pick("Save and close", "บันทึกแล้วปิด")).clicked() {
+                if theme::primary_button(ui, lang.pick("Save and close", "บันทึกแล้วปิด"), true).clicked() {
                     choice = Some(true);
                 }
-                if ui.button(lang.pick("Close without saving", "ปิดโดยไม่บันทึก")).clicked() {
+                if theme::outline_button(ui, lang.pick("Close without saving", "ปิดโดยไม่บันทึก")).clicked() {
                     choice = Some(false);
                 }
-                if ui.button(lang.pick("Cancel", "ยกเลิก")).clicked() {
+                if theme::ghost_button(ui, lang.pick("Cancel", "ยกเลิก")).clicked() {
                     self.confirm_close = false;
                 }
             });
@@ -475,13 +509,19 @@ impl App {
         }
     }
 
+    fn page_header(&self, ui: &mut egui::Ui, title: &str, hint: &str) {
+        ui.heading(title);
+        theme::hint(ui, hint);
+        ui.add_space(16.0);
+    }
+
     fn layer_picker(&mut self, ui: &mut egui::Ui) {
+        let options: Vec<(usize, String)> = (0..LAYERS)
+            .map(|l| (l, if l == 0 { self.t("Base", "หลัก").to_string() } else { format!("Fn {l}") }))
+            .collect();
         ui.horizontal(|ui| {
-            ui.label(self.t("Layer:", "เลเยอร์:"));
-            for l in 0..LAYERS {
-                let name = if l == 0 { self.t("Base", "หลัก").to_string() } else { format!("Fn {l}") };
-                ui.selectable_value(&mut self.layer, l, name);
-            }
+            ui.label(RichText::new(self.t("Layer", "เลเยอร์")).color(theme::palette(ui).muted));
+            theme::segmented(ui, &mut self.layer, &options);
         })
         .response
         .on_hover_text(self.t(
@@ -532,11 +572,10 @@ impl App {
         let scale = width / bounds.width();
         let (resp, painter) = ui.allocate_painter(Vec2::new(width, bounds.height() * scale), Sense::click());
         let to_screen = |p: Pos2| resp.rect.min + (p - bounds.min) * scale;
-        let vis = ui.visuals();
-        painter.rect_filled(resp.rect, 12.0, vis.extreme_bg_color);
+        let pal = theme::palette(ui);
+        painter.rect_filled(resp.rect, theme::KEY_RADIUS, pal.surface_subtle);
 
         let knob = knob_bounds(keys).map(|r| Rect::from_min_max(to_screen(r.min), to_screen(r.max)));
-        let mut hit = None;
         let pointer = resp
             .clicked()
             .then(|| ui.input(|i| i.pointer.interact_pos()))
@@ -544,9 +583,32 @@ impl App {
         // Draw knob halves first so the press area sits on top.
         let mut order: Vec<&Key> = keys.iter().collect();
         order.sort_by_key(|k| k.key_type == 0);
+        let screen_rect = |k: &Key| {
+            Rect::from_min_max(
+                to_screen(Pos2::new(k.x as f32, k.y as f32)),
+                to_screen(Pos2::new((k.x + k.width as i32) as f32, (k.y + k.height as i32) as f32)),
+            )
+        };
+        let hits = |k: &Key, pt: Pos2| {
+            let r = screen_rect(k);
+            match knob {
+                Some(kr) if k.key_type != 0 => {
+                    let c = kr.center();
+                    pt.distance(c) <= kr.width().min(kr.height()) / 2.0 && (pt.x < c.x) == (r.center().x < c.x)
+                }
+                Some(kr) if kr.contains_rect(r) => pt.distance(r.center()) <= r.width().min(r.height()) / 2.0,
+                _ => r.contains(pt),
+            }
+        };
+        let hovered_id = resp
+            .hover_pos()
+            .and_then(|pt| order.iter().rev().find(|k| hits(k, pt)).map(|k| k.id));
+        if hovered_id.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
-        for k in order {
-            let r = Rect::from_min_max(to_screen(Pos2::new(k.x as f32, k.y as f32)), to_screen(Pos2::new((k.x + k.width as i32) as f32, (k.y + k.height as i32) as f32)));
+        for k in order.iter().copied() {
+            let r = screen_rect(k);
             let selected = k.id == self.selected;
             let (mut text, led) = label(k);
             match k.key_type {
@@ -554,13 +616,28 @@ impl App {
                 2 => text = format!("↺\n{text}"),
                 _ => {}
             }
-            let fill = if selected { vis.selection.bg_fill } else { vis.widgets.inactive.bg_fill };
-            let stroke = Stroke::new(if selected { 2.0 } else { 1.0 }, vis.widgets.noninteractive.bg_stroke.color);
-            let text_color = if selected { Color32::WHITE } else { vis.text_color() };
             let inside_knob = k.key_type == 0 && knob.is_some_and(|kr| kr.contains_rect(r));
+            let hovered = hovered_id == Some(k.id);
+            let fill = if selected {
+                pal.accent_soft
+            } else if hovered && ui.visuals().dark_mode {
+                pal.hover
+            } else {
+                pal.surface
+            };
+            let stroke = if selected {
+                Stroke::new(1.5, pal.accent_border)
+            } else if hovered {
+                Stroke::new(1.0, pal.input_hover)
+            } else {
+                Stroke::new(1.0, pal.border)
+            };
+            let text_color = if selected { pal.accent } else { pal.text_secondary };
+            if !inside_knob && k.key_type == 0 {
+                ui.painter().add(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: pal.shadow }.as_shape(r, theme::KEY_RADIUS));
+            }
 
             let mut text_pos = r.center();
-            let contains;
             if k.key_type != 0 {
                 let kr = knob.unwrap();
                 let c = kr.center();
@@ -575,29 +652,24 @@ impl App {
                     .collect();
                 painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
                 text_pos = c + Vec2::new(if left { -radius * 0.6 } else { radius * 0.6 }, 0.0);
-                contains = pointer.is_some_and(|p| p.distance(c) <= radius && (p.x < c.x) == left);
             } else if inside_knob {
                 let radius = r.width().min(r.height()) / 2.0;
                 painter.circle(r.center(), radius, fill, stroke);
-                contains = pointer.is_some_and(|p| p.distance(r.center()) <= radius);
             } else {
-                painter.rect(r, 10.0, fill, stroke, StrokeKind::Inside);
-                contains = pointer.is_some_and(|p| r.contains(p));
+                painter.rect(r, theme::KEY_RADIUS, fill, stroke, StrokeKind::Inside);
             }
             if let Some(c) = led {
-                painter.circle_filled(Pos2::new(r.center().x, r.top() + 10.0), 4.0, c);
+                painter.circle_filled(Pos2::new(r.center().x, r.top() + 12.0), 4.5, c);
             }
             let wrap = match (k.key_type, knob) {
                 (1 | 2, Some(kr)) => kr.width() * 0.3,
-                _ => r.width() - 12.0,
+                _ => r.width() - 16.0,
             };
-            let galley = painter.layout(text, FontId::proportional(13.0), text_color, wrap.max(30.0));
+            let font = if selected { theme::semibold(13.0) } else { FontId::proportional(13.0) };
+            let galley = painter.layout(text, font, text_color, wrap.max(30.0));
             painter.galley(text_pos - galley.size() / 2.0, galley, text_color);
-            if resp.clicked() && contains {
-                hit = Some(k.id);
-            }
         }
-        hit
+        pointer.and_then(|pt| order.iter().rev().find(|k| hits(k, pt)).map(|k| k.id))
     }
 }
 
@@ -605,15 +677,21 @@ impl App {
 
 impl App {
     fn keys_tab(&mut self, ui: &mut egui::Ui) {
+        self.page_header(
+            ui,
+            self.t("Keys", "ปุ่ม"),
+            self.t("Pick a key or a knob half, then choose what it does on each layer.", "เลือกปุ่มหรือด้านของลูกบิด แล้วกำหนดการทำงานในแต่ละเลเยอร์"),
+        );
         self.layer_picker(ui);
-        ui.add_space(6.0);
+        ui.add_space(12.0);
         let lang = self.lang;
         let layer = self.layer;
-        if let Some(id) = self.pad_view(ui, |k| (keymap::describe(&k.functions[layer], lang), None)) {
+        let clicked = theme::card(ui, |ui| self.pad_view(ui, |k| (keymap::describe(&k.functions[layer], lang), None)));
+        if let Some(id) = clicked {
             self.selected = id;
             self.capture = None;
         }
-        ui.add_space(10.0);
+        ui.add_space(16.0);
 
         let Some(state) = self.state() else { return };
         let Some(key) = state.keys.iter().find(|k| k.id == self.selected) else { return };
@@ -622,10 +700,12 @@ impl App {
         let texts: Vec<String> = state.texts.iter().map(|t| t.content.clone()).collect();
         let pwd_count = state.passwords.len();
 
-        ui.heading(format!("{title} — {}", if layer == 0 { self.t("Base layer", "เลเยอร์หลัก").to_string() } else { format!("Fn {layer}") }));
-        ui.add_space(4.0);
+        let layer_name = if layer == 0 { self.t("Base layer", "เลเยอร์หลัก").to_string() } else { format!("Fn {layer}") };
         let mut f = current;
-        self.function_editor(ui, &mut f, &texts, pwd_count);
+        theme::card(ui, |ui| {
+            editor_title(ui, &title, &layer_name);
+            self.function_editor(ui, &mut f, &texts, pwd_count);
+        });
         if f != current {
             self.set_function(self.selected, layer, f);
         }
@@ -826,6 +906,18 @@ impl App {
     }
 }
 
+/// Card heading: item name plus a muted context label on the right.
+fn editor_title(ui: &mut egui::Ui, title: &str, context: &str) {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).font(theme::semibold(17.0)).color(p.foreground));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(context).size(12.5).color(p.muted));
+        });
+    });
+    ui.add_space(8.0);
+}
+
 fn layer_name(l: u8, lang: Lang) -> String {
     if l == 0 { lang.pick("Base", "หลัก").into() } else { format!("Fn {l}") }
 }
@@ -872,39 +964,49 @@ fn slot_combo(ui: &mut egui::Ui, id: &str, value: &mut u8, count: usize, name: i
 
 impl App {
     fn lighting_tab(&mut self, ui: &mut egui::Ui) {
+        self.page_header(
+            ui,
+            self.t("Lighting", "ไฟ"),
+            self.t("Each key has its own light with a separate effect per layer.", "แต่ละปุ่มมีไฟของตัวเอง และตั้งเอฟเฟกต์แยกตามเลเยอร์ได้"),
+        );
         let Some(lights) = self.state().map(|s| s.lights.clone()) else { return };
         if lights.is_empty() {
-            ui.label(self.t("This device has no configurable lighting.", "อุปกรณ์นี้ไม่มีไฟที่ปรับได้"));
+            theme::hint(ui, self.t("This device has no configurable lighting.", "อุปกรณ์นี้ไม่มีไฟที่ปรับได้"));
             return;
         }
         self.layer_picker(ui);
-        ui.add_space(6.0);
+        ui.add_space(12.0);
         let lang = self.lang;
         let layer = self.layer;
-        let clicked = self.pad_view(ui, |k| match lights.iter().find(|l| l.id == k.id) {
-            Some(l) => {
-                let s = &l.steps[layer];
-                let fixed = s.values[0] == 0 && s.action != 1;
-                let color = fixed.then(|| Color32::from_rgb(s.values[3], s.values[4], s.values[5]));
-                (keymap::pick_name(keymap::LIGHT_EFFECTS, s.action, lang), color)
-            }
-            None => (String::new(), None),
+        let clicked = theme::card(ui, |ui| {
+            self.pad_view(ui, |k| match lights.iter().find(|l| l.id == k.id) {
+                Some(l) => {
+                    let s = &l.steps[layer];
+                    let fixed = s.values[0] == 0 && s.action != 1;
+                    let color = fixed.then(|| Color32::from_rgb(s.values[3], s.values[4], s.values[5]));
+                    (keymap::pick_name(keymap::LIGHT_EFFECTS, s.action, lang), color)
+                }
+                None => (String::new(), None),
+            })
         });
         if let Some(id) = clicked {
             self.selected = id;
         }
-        ui.add_space(10.0);
+        ui.add_space(16.0);
 
         let Some(state) = self.state() else { return };
         let Some(light) = state.lights.iter().find(|l| l.id == self.selected) else {
-            ui.label(self.t("This key has no light. Pick another one.", "ปุ่มนี้ไม่มีไฟ เลือกปุ่มอื่น"));
+            theme::hint(ui, self.t("This key has no light. Pick another one.", "ปุ่มนี้ไม่มีไฟ เลือกปุ่มอื่น"));
             return;
         };
         let (id, current) = (light.id, light.steps[layer].clone());
-        ui.heading(format!("{} — {}", self.t("Light", "ไฟ"), key_name(&state.keys, id, lang)));
-        ui.add_space(4.0);
+        let title = format!("{} — {}", self.t("Light", "ไฟ"), key_name(&state.keys, id, lang));
+        let layer_label = if layer == 0 { self.t("Base layer", "เลเยอร์หลัก").to_string() } else { format!("Fn {layer}") };
         let mut s = current.clone();
-        light_editor(ui, &mut s, lang);
+        theme::card(ui, |ui| {
+            editor_title(ui, &title, &layer_label);
+            light_editor(ui, &mut s, lang);
+        });
         if s != current {
             self.set_light_step(id, layer, s);
         }
@@ -993,27 +1095,26 @@ impl App {
         let (texts, pwds) = (state.texts.clone(), state.passwords.clone());
         let lang = self.lang;
 
-        ui.heading(self.t("Texts", "ข้อความ"));
-        ui.label(RichText::new(self.t(
-            "Typed by keys set to “Type text”. Up to 28 characters each; Thai and emoji are supported.",
-            "ใช้กับปุ่มที่ตั้งเป็น “พิมพ์ข้อความ” ช่องละไม่เกิน 28 ตัวอักษร รองรับภาษาไทย",
-        )).weak());
-        ui.add_space(4.0);
+        self.page_header(
+            ui,
+            self.t("Texts & passwords", "ข้อความและรหัสผ่าน"),
+            self.t("Changes are sent when you leave a field.", "ระบบจะส่งค่าลงอุปกรณ์เมื่อออกจากช่องที่แก้ไข"),
+        );
         let mut text_writes = Vec::new();
-        egui::Grid::new("texts").num_columns(2).striped(true).show(ui, |ui| {
-            for (i, t) in texts.iter().enumerate() {
-                let used = !t.content.is_empty() || i == 0 || texts.get(i - 1).is_some_and(|p| !p.content.is_empty());
-                if !used && i >= 8 {
-                    continue;
-                }
-                ui.label(format!("#{}", i + 1));
+        theme::card(ui, |ui| {
+            editor_title(ui, self.t("Texts", "ข้อความ"), self.t("“Type text” action", "ใช้กับ “พิมพ์ข้อความ”"));
+            theme::hint(ui, self.t(
+                "Up to 28 characters each. Thai and emoji are supported.",
+                "ช่องละไม่เกิน 28 ตัวอักษร รองรับภาษาไทย",
+            ));
+            ui.add_space(8.0);
+            slot_grid(ui, "texts", texts.len(), 8, |i| !texts[i].content.is_empty(), |ui, i| {
                 let draft = &mut self.text_drafts[i];
-                let resp = ui.add(egui::TextEdit::singleline(draft).char_limit(protocol::MAX_TEXT_LEN).desired_width(380.0));
-                if resp.lost_focus() && *draft != t.content {
-                    text_writes.push(protocol::Text { id: t.id, content: draft.clone() });
+                let resp = ui.add(text_input(draft).char_limit(protocol::MAX_TEXT_LEN));
+                if resp.lost_focus() && *draft != texts[i].content {
+                    text_writes.push(protocol::Text { id: texts[i].id, content: draft.clone() });
                 }
-                ui.end_row();
-            }
+            });
         });
         for t in text_writes {
             let ok = self.with_device(|dev, state| {
@@ -1029,40 +1130,36 @@ impl App {
         if pwds.is_empty() {
             return;
         }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.heading(self.t("Passwords", "รหัสผ่าน"));
-            ui.checkbox(&mut self.show_passwords, lang.pick("Show", "แสดง"));
-        });
-        ui.label(RichText::new(self.t(
-            "Stored on the keypad in plain form. ASCII only. Never included in exported profiles.",
-            "เก็บไว้ในอุปกรณ์แบบไม่เข้ารหัส ใช้ได้เฉพาะอักษรภาษาอังกฤษ/ตัวเลข และจะไม่ถูกส่งออกในไฟล์โปรไฟล์",
-        )).weak());
-        ui.add_space(4.0);
+        ui.add_space(16.0);
         let mut pwd_writes = Vec::new();
-        egui::Grid::new("pwds").num_columns(2).striped(true).show(ui, |ui| {
-            for (i, p) in pwds.iter().enumerate() {
-                let used = !p.content.is_empty() || i == 0 || pwds.get(i - 1).is_some_and(|q| !q.content.is_empty());
-                if !used && i >= 4 {
-                    continue;
-                }
-                ui.label(format!("#{}", i + 1));
+        let show = self.show_passwords;
+        let mut toggle = false;
+        theme::card(ui, |ui| {
+            let p = theme::palette(ui);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.t("Passwords", "รหัสผ่าน")).font(theme::semibold(17.0)).color(p.foreground));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if show { lang.pick("Hide", "ซ่อน") } else { lang.pick("Show", "แสดง") };
+                    toggle = theme::ghost_button(ui, label).clicked();
+                });
+            });
+            theme::hint(ui, self.t(
+                "Stored on the keypad in plain form. ASCII only. Never included in exported profiles.",
+                "เก็บไว้ในอุปกรณ์แบบไม่เข้ารหัส ใช้ได้เฉพาะอักษรภาษาอังกฤษ/ตัวเลข และจะไม่ถูกส่งออกในไฟล์โปรไฟล์",
+            ));
+            ui.add_space(8.0);
+            slot_grid(ui, "pwds", pwds.len(), 4, |i| !pwds[i].content.is_empty(), |ui, i| {
                 let draft = &mut self.pwd_drafts[i];
-                let resp = ui.add(
-                    egui::TextEdit::singleline(draft)
-                        .password(!self.show_passwords)
-                        .char_limit(p.max)
-                        .desired_width(380.0),
-                );
+                let resp = ui.add(text_input(draft).password(!show).char_limit(pwds[i].max));
                 if resp.changed() {
                     draft.retain(|c| c.is_ascii() && !c.is_ascii_control());
                 }
-                if resp.lost_focus() && *draft != p.content {
-                    pwd_writes.push(protocol::Password { content: draft.clone(), ..p.clone() });
+                if resp.lost_focus() && *draft != pwds[i].content {
+                    pwd_writes.push(protocol::Password { content: draft.clone(), ..pwds[i].clone() });
                 }
-                ui.end_row();
-            }
+            });
         });
+        self.show_passwords ^= toggle;
         for p in pwd_writes {
             let ok = self.with_device(|dev, state| {
                 dev.write_password(&p)?;
@@ -1088,12 +1185,15 @@ impl App {
             state.options.as_ref().and_then(|o| o.get(4).copied()),
         );
         let current_name = state.name.clone();
-        egui::Grid::new("device").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-            ui.label(self.t("Device name", "ชื่ออุปกรณ์"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.name_draft).char_limit(protocol::MAX_NAME_LEN));
+        self.page_header(
+            ui,
+            self.t("Device", "อุปกรณ์"),
+            self.t("Name and behaviour of the keypad itself.", "ชื่อและการทำงานของตัวอุปกรณ์"),
+        );
+        theme::card(ui, |ui| {
+            setting_row(ui, self.t("Device name", "ชื่ออุปกรณ์"), self.t("Up to 15 characters.", "ไม่เกิน 15 ตัวอักษร"), |ui| {
                 let changed = self.name_draft != current_name && !self.name_draft.trim().is_empty();
-                if ui.add_enabled(changed, egui::Button::new(self.t("Apply", "ใช้ชื่อนี้"))).clicked() {
+                if theme::primary_button(ui, self.t("Apply", "ใช้ชื่อนี้"), changed).clicked() {
                     let name = self.name_draft.trim().to_string();
                     let ok = self.with_device(|dev, state| {
                         dev.write_device_name(&name)?;
@@ -1102,52 +1202,95 @@ impl App {
                     });
                     self.unsaved |= ok.is_some();
                 }
+                ui.add(text_input(&mut self.name_draft).char_limit(protocol::MAX_NAME_LEN).desired_width(200.0));
             });
-            ui.end_row();
 
             if let Some(mut ms) = debounce {
-                ui.label(self.t("Debounce time (ms)", "เวลากันปุ่มเด้ง (ms)"));
-                let resp = ui
-                    .add(egui::DragValue::new(&mut ms).range(1..=50))
-                    .on_hover_text(self.t("Raise it if a key sometimes registers twice.", "เพิ่มค่านี้ถ้าปุ่มบางครั้งกดติดสองครั้ง"));
-                if resp.changed() {
-                    let ok = self.with_device(|dev, state| {
-                        let Some(opts) = state.options.as_mut() else { return Ok(()) };
-                        let mut updated = opts.clone();
-                        updated[4] = ms;
-                        dev.write_options(&updated)?;
-                        *opts = updated;
-                        Ok(())
-                    });
-                    self.unsaved |= ok.is_some();
-                }
-                ui.end_row();
+                row_divider(ui);
+                setting_row(
+                    ui,
+                    self.t("Debounce time", "เวลากันปุ่มเด้ง"),
+                    self.t("Raise it if a key sometimes registers twice.", "เพิ่มค่านี้ถ้าปุ่มบางครั้งกดติดสองครั้ง"),
+                    |ui| {
+                        if ui.add(egui::DragValue::new(&mut ms).range(1..=50).suffix(" ms")).changed() {
+                            let ok = self.with_device(|dev, state| {
+                                let Some(opts) = state.options.as_mut() else { return Ok(()) };
+                                let mut updated = opts.clone();
+                                updated[4] = ms;
+                                dev.write_options(&updated)?;
+                                *opts = updated;
+                                Ok(())
+                            });
+                            self.unsaved |= ok.is_some();
+                        }
+                    },
+                );
             }
 
-            ui.label(self.t("Firmware", "เฟิร์มแวร์"));
-            ui.label(version.to_string());
-            ui.end_row();
-            ui.label(self.t("Serial number", "หมายเลขซีเรียล"));
-            ui.label(serial);
-            ui.end_row();
+            row_divider(ui);
+            setting_row(ui, self.t("Firmware", "เฟิร์มแวร์"), "", |ui| {
+                ui.label(RichText::new(version.to_string()).monospace());
+            });
+            row_divider(ui);
+            setting_row(ui, self.t("Serial number", "หมายเลขซีเรียล"), "", |ui| {
+                ui.label(RichText::new(serial).monospace());
+            });
         });
         ui.add_space(16.0);
-        ui.label(RichText::new(self.t(
+        theme::hint(ui, self.t(
             "Unofficial tool. It speaks the same USB protocol as the FiiO web configurator.",
             "โปรแกรมนี้ไม่ใช่ของ FiiO อย่างเป็นทางการ แต่ใช้โปรโตคอล USB เดียวกับเว็บของ FiiO",
-        )).weak());
+        ));
     }
 }
 
-fn install_fonts(ctx: &egui::Context) {
-    // egui's bundled fonts lack Thai and some symbols; borrow Windows' fonts.
-    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    let groups: [&[&str]; 2] = [&["LeelawUI.ttf", "leelawad.ttf", "tahoma.ttf"], &["seguisym.ttf"]];
-    for (n, candidates) in groups.iter().enumerate() {
-        let Some(bytes) = candidates.iter().find_map(|f| std::fs::read(dir.join("Fonts").join(f)).ok()) else { continue };
-        let families = [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
-            .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
-        ctx.add_font(FontInsert::new(&format!("system-{n}"), egui::FontData::from_owned(bytes), families.to_vec()));
-    }
+/// Single-line input in the bordered style of `.input`.
+fn text_input(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(14, 8))
+}
+
+/// Numbered slot rows. Shows `min` rows, every filled slot, and one empty
+/// slot after the last filled one.
+fn slot_grid(
+    ui: &mut egui::Ui,
+    id: &str,
+    count: usize,
+    min: usize,
+    filled: impl Fn(usize) -> bool,
+    mut row: impl FnMut(&mut egui::Ui, usize),
+) {
+    let p = theme::palette(ui);
+    egui::Grid::new(id).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        for i in 0..count {
+            if i >= min && !filled(i) && !filled(i - 1) {
+                continue;
+            }
+            ui.label(RichText::new(format!("{:>2}", i + 1)).monospace().color(p.muted));
+            row(ui, i);
+            ui.end_row();
+        }
+    });
+}
+
+/// Title and hint on the left, control on the right (`.setting-row`).
+fn setting_row(ui: &mut egui::Ui, title: &str, hint: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).size(15.0).color(p.foreground));
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).size(13.0).color(p.muted));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+fn row_divider(ui: &mut egui::Ui) {
+    let p = theme::palette(ui);
+    ui.add_space(8.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    ui.add_space(8.0);
 }
