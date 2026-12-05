@@ -1,0 +1,103 @@
+# 🎉 KB1K Configurator
+
+A native Windows configurator for the **FiiO KB1K** macro pad that replaces the web tool at [keyboard.jadeaudio.com](https://keyboard.jadeaudio.com/). It talks to the pad directly over USB, works offline, and ships as a single self-contained `.exe` with an English and Thai UI. *Unofficial — not affiliated with FiiO.*
+
+![version](https://img.shields.io/badge/version-0.1.0-blue)
+![platform](https://img.shields.io/badge/platform-windows-lightgrey)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+### ✨ Features
+
+- **Keys & knob** — shortcuts (up to 3 keys + modifiers, with **Record** from your keyboard), media/system keys, mouse, tap/hold, type text, type password, Fn layers
+- **5 layers** per key (Base + Fn 1–4)
+- **Lighting** — effect, color / color table, speed and trigger, per layer
+- **Texts** (128 slots, Thai supported) and **passwords** (64 slots)
+- **Device** — rename, debounce time, firmware and serial info
+- **Import / export** profiles as JSON (passwords are never exported)
+- Hot-plug detection and an unsaved-changes warning on close
+
+### ✅ Requirements
+
+- Windows 10 / 11 (x64)
+- [Rust](https://www.rust-lang.org/tools/install) toolchain, GNU or MSVC — only needed to build from source
+
+### 🚀 Installation
+
+```shell
+cargo build --release
+```
+
+The output `target/release/kb1k-config.exe` has no runtime dependencies beyond Windows system DLLs — copy it anywhere and run it.
+
+### 🐳 Deployment
+
+Releasing to [winget](https://github.com/microsoft/winget-pkgs) as a `portable` package (winget puts `kb1k-config.exe` on the PATH):
+
+1. Bump `version` in `Cargo.toml`.
+2. Build the exe and render the manifests:
+
+   ```powershell
+   ./packaging/build-release.ps1 -InstallerUrl https://github.com/<you>/<repo>/releases/download/v0.1.0/kb1k-config-0.1.0-x64.exe
+   ```
+
+   This produces `dist/kb1k-config-<ver>-x64.exe` and `dist/winget/<ver>/*.yaml`, validated with `winget validate`.
+3. Upload the exe to that exact URL (e.g. a GitHub release), then submit the manifests to [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) under `manifests/n/Natthasath/KB1KConfigurator/<ver>/`, or use `wingetcreate submit`.
+
+| Script parameter | Default |
+| --- | --- |
+| `-PackageId` | `Natthasath.KB1KConfigurator` |
+| `-Publisher` | `Natthasath` |
+
+Consider code-signing the exe so SmartScreen does not warn on first launch.
+
+### 🏆 Usage
+
+```shell
+cargo run --release
+```
+
+Plug in the KB1K — it is detected automatically. Pick a key (or knob half), choose a layer, and set its action.
+
+> [!IMPORTANT]
+> Changes apply to the pad immediately but live only in its RAM. Press **Save to device** to write them to flash, otherwise they are lost when the pad is unplugged — the same model as the web configurator.
+
+Developer utilities that work against a plugged-in pad:
+
+```shell
+cargo run --example roundtrip                   # write-path check; restores everything, no flash save
+cargo run --example backup -- save my.json      # dump device config
+cargo run --example backup -- restore my.json   # write it back (RAM only)
+```
+
+### 📝 API Reference
+
+The KB1K (USB `8089:0008`, a SayoDevice-based board) is configured over a vendor HID collection (usage page `0xFF00`) with 64-byte reports, report ID 2.
+
+```text
+request:  [cmd, size, method(0=read,1=write), id, data…, checksum]
+checksum: (sum(bytes[0 .. size+2]) + 2) mod 256, stored at index size+2
+reply:    [status(0=ok, 3/255=end/unsupported), size, …]
+```
+
+| cmd | Meaning |
+| --- | --- |
+| `0x00` | Meta info (firmware version, supported command list) |
+| `0x04` | Save to flash (`04 02 72 96 cs`) |
+| `0x08` | Device name (UTF-16LE) |
+| `0x0B` | Password slots (ASCII) |
+| `0x0C` | Text slots (UTF-16LE, 28 units) |
+| `0x10` | Lighting per key: 5 × `[effect, colorMode, speed, event, R, G, B, on, off, table]` |
+| `0x16` | Key: geometry + 5 × `[mode, 0, v0, v1, v2, v3]` (one per layer) |
+| `0xFC` | Option bytes (index 4 = debounce ms) |
+
+Tables are read by sending `read(cmd, id)` for id = 0, 1, 2… until the status byte is 3 or 255. See [`src/protocol.rs`](src/protocol.rs) and [`src/keymap.rs`](src/keymap.rs) for every field.
+
+### 🧪 Testing
+
+```shell
+cargo test --lib   # protocol unit tests, no device needed
+```
+
+### 📜 License
+
+This project is licensed under the [MIT License](LICENSE).

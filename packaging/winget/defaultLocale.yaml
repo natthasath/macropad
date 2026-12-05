@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: {{ID}}
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: {{PUBLISHER}}
+PackageName: KB1K Configurator
+License: MIT
+ShortDescription: Desktop configurator for the FiiO KB1K macro pad (unofficial).
+Description: |-
+  Remap keys and the knob, set up Fn layers, lighting, text and password
+  macros on the FiiO KB1K without the web configurator. Works offline over USB.
+Tags:
+  - fiio
+  - kb1k
+  - macropad
+  - keyboard
+  - remap
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
