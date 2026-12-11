@@ -1932,7 +1932,15 @@ impl App {
             editor_title(ui, self.t("Item", "รายการ"), &self.breadcrumb(path));
             egui::Grid::new("radial_item").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label(self.t("Name", "ชื่อ"));
-                ui.add(text_input(&mut node.label).char_limit(40));
+                ui.vertical(|ui| {
+                    ui.add(text_input(&mut node.label).char_limit(40));
+                    if radial::label_truncated(ui.painter(), &self.menu, path, &node.label) {
+                        theme::hint(ui, lang.pick(
+                            "Too long for its wedge, so it's cut with “…”. The centre shows it in full on hover.",
+                            "ชื่อยาวเกินช่อง จะถูกตัดเป็น “…” ชื่อเต็มจะแสดงที่วงกลางตรงกลางเมื่อชี้",
+                        ));
+                    }
+                });
                 ui.end_row();
 
                 ui.label(self.t("Icon", "ไอคอน"));

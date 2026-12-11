@@ -4,7 +4,7 @@ A native Windows configurator for the **FiiO KB1K** macro pad that replaces the 
 
 ![version](https://img.shields.io/badge/version-0.1.0-blue)
 ![platform](https://img.shields.io/badge/platform-windows-lightgrey)
-![license](https://img.shields.io/badge/license-MIT-green)
+![license](https://img.shields.io/github/license/natthasath/macropad)
 
 ### ✨ Features
 
@@ -13,7 +13,7 @@ A native Windows configurator for the **FiiO KB1K** macro pad that replaces the 
 - **Texts** (128 slots, Thai supported) and **passwords** (64 slots)
 - **Device** — rename, debounce time, firmware and serial info
 - **Import / export** profiles as JSON (passwords are never exported)
-- **Radial menu** — press the knob for a pie menu at the mouse pointer, nested to any depth (see below)
+- **Radial menu** — press the knob for a pie menu at the mouse pointer, nested to any depth, with labels that fit their wedges (see [Usage](#-usage))
 - Hot-plug detection and an unsaved-changes warning on close
 
 ### ✅ Requirements
@@ -61,17 +61,7 @@ Plug in the KB1K — it is detected automatically. Pick a key (or knob half) and
 > [!IMPORTANT]
 > Changes apply to the pad immediately but live only in its RAM. Press **Save to device** to write them to flash, otherwise they are lost when the pad is unplugged — the same model as the web configurator.
 
-Developer utilities that work against a plugged-in pad:
-
-```shell
-cargo run --example roundtrip                   # write-path check; restores everything, no flash save
-cargo run --example backup -- save my.json      # dump device config
-cargo run --example backup -- restore my.json   # write it back (RAM only)
-```
-
-### 🎯 Radial menu
-
-Pressing the knob opens a pie menu centred on the mouse pointer, styled after Orbital for macOS: a hub, a ring of wedges for the current level, and an outer ring that previews the children of the highlighted wedge. Submenus nest to any depth.
+**Radial menu.** Pressing the knob opens a pie menu centred on the mouse pointer, styled after Orbital for macOS: a hub, a ring of wedges for the current level, and an outer ring that previews the children of the highlighted wedge. Submenus nest to any depth.
 
 1. Open **Radial menu** in the sidebar and press **Use for radial menu** — the knob press is set to send **F20** (pick F13–F24 if F20 is taken). Press **Save to device** to keep it.
 2. Press the knob anywhere in Windows.
@@ -86,8 +76,24 @@ Pressing the knob opens a pie menu centred on the mouse pointer, styled after Or
 
 Items can open an app, file, folder, website or `shell:` / `ms-settings:` link, send a keyboard shortcut (`Ctrl+Shift+S`, `MediaPlayPause`), type text (Thai works), or lock the PC. Edit them in the tab's live preview and the list under it (**+ Add shortcut** adds one; **Edit shortcut** records it from the keyboard or lets you pick Ctrl / Shift / Alt / Win and a key, then **Save shortcut**; **Delete** asks for a second click), or as JSON in `%APPDATA%\KB1K Configurator\data\radial-menu.json` (**Open file**, then **Reload**).
 
-> [!NOTE]
-> The menu only works while the app runs. With the radial menu on, closing the window keeps it in the tray; use the tray icon's **Quit** to exit. The menu window never takes focus, so shortcuts and text go to the app you were using.
+Labels are fitted to the shape of each wedge, centred under their icon:
+
+| Step | When the name doesn't fit |
+| --- | --- |
+| 1 | Names with spaces wrap onto two balanced lines (Thai, which has no spaces between words, never breaks mid-word) |
+| 2 | The whole ring shrinks to one shared smaller size, down to 10.5 pt, so siblings stay alike |
+| 3 | In thin wedges the label moves outward, where the wedge is wider |
+| 4 | Anything still too long is cut with `…`; the hub shows the full name on hover, and the item editor warns under **Name** |
+
+The menu only works while the app runs. With the radial menu on, closing the window keeps it in the tray; use the tray icon's **Quit** to exit. The menu window never takes focus, so shortcuts and text go to the app you were using.
+
+Developer utilities that work against a plugged-in pad:
+
+```shell
+cargo run --example roundtrip                   # write-path check; restores everything, no flash save
+cargo run --example backup -- save my.json      # dump device config
+cargo run --example backup -- restore my.json   # write it back (RAM only)
+```
 
 ### 📝 API Reference
 
@@ -115,7 +121,7 @@ Tables are read by sending `read(cmd, id)` for id = 0, 1, 2… until the status 
 ### 🧪 Testing
 
 ```shell
-cargo test --lib   # protocol unit tests, no device needed
+cargo test --lib   # protocol, keymap and radial-menu tests, no device needed
 ```
 
 ### 🙏 Credits

@@ -8,10 +8,11 @@
 
 use std::f32::consts::{PI, TAU};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::epaint::{Mesh, PathShape, PathStroke};
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Align2, Color32, FontFamily, FontId, Id, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
+use egui::{Align2, Color32, FontFamily, FontId, Galley, Id, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
@@ -602,11 +603,265 @@ fn halo(painter: &Painter, c: Pos2, r0: f32, r1: f32, alpha: f32) {
     painter.add(Shape::mesh(mesh));
 }
 
-fn fit_text(painter: &Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
-    job.wrap = TextWrapping { max_width: max_width.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+// ----------------------------------------------------------------- labels --
+
+/// Ring text sizes tried in turn, as fractions of the full size. A ring
+/// shares one size so siblings read alike; 0.84 keeps 12.5 pt at 10.5.
+const SHRINK: [f32; 4] = [1.0, 0.94, 0.88, 0.84];
+/// Outer-ring items are drawn this much smaller than inner-ring ones.
+const OUTER_CONTENT: f32 = 0.86;
+/// Clearance between a label and its wedge's edges, at scale 1.
+const LABEL_INSET: f32 = 6.0;
+const ICON_SIZE: f32 = 19.0;
+const ICON_GAP: f32 = 4.0;
+const DOT_GAP: f32 = 4.0;
+const DOT_R: f32 = 1.8;
+
+/// Area a label must stay in: a ring, cut to a wedge when `edges` holds its
+/// edge angles and the straight gap between wedges.
+#[derive(Clone, Copy)]
+struct Region {
+    r_in: f32,
+    r_out: f32,
+    edges: Option<(f32, f32, f32)>,
+}
+
+/// A wedge's region and its content centre, relative to the menu centre.
+struct Slot {
+    region: Region,
+    at: Vec2,
+}
+
+/// Half-width of the widest level box of half-height `hh` centred on `p`
+/// that stays `inset` inside `region`; 0 when not even a sliver fits.
+/// Corners bound the outer arc and the straight edges; the closest point
+/// bounds the inner arc, the one side that curves into the box.
+fn room(region: &Region, p: Vec2, hh: f32, inset: f32) -> f32 {
+    let fits = |hw: f32| {
+        let corners = [vec2(-hw, -hh), vec2(hw, -hh), vec2(-hw, hh), vec2(hw, hh)].map(|d| p + d);
+        if corners.iter().any(|q| q.length() > region.r_out - inset) {
+            return false;
+        }
+        let nearest = vec2(0f32.clamp(p.x - hw, p.x + hw), 0f32.clamp(p.y - hh, p.y + hh));
+        if region.r_in > 0.0 && nearest.length() < region.r_in + inset {
+            return false;
+        }
+        region.edges.is_none_or(|(a0, a1, gap)| {
+            let (n0, n1) = (Vec2::angled(a0 + PI / 2.0), Vec2::angled(a1 - PI / 2.0));
+            corners.iter().all(|q| q.dot(n0) >= gap / 2.0 + inset && q.dot(n1) >= gap / 2.0 + inset)
+        })
+    };
+    if !fits(0.0) {
+        return 0.0;
+    }
+    let (mut lo, mut hi) = (0.0, region.r_out);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if fits(mid) { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Distance from the centre along `slot`'s centre line where a box of
+/// half-height `hh` has the most room, and that half-width. Wedges widen
+/// outward, so a thin one has more room past its middle.
+fn widest(slot: &Slot, hh: f32, inset: f32) -> (f32, f32) {
+    let Region { r_in, r_out, .. } = slot.region;
+    let mut best = (slot.at.length(), room(&slot.region, slot.at, hh, inset));
+    for k in 0..=16 {
+        let r = r_in + (r_out - r_in) * k as f32 / 16.0;
+        let w = room(&slot.region, slot.at.normalized() * r, hh, inset);
+        if w > best.1 + 0.5 {
+            best = (r, w);
+        }
+    }
+    best
+}
+
+fn inner_slots(g: &Geometry, n: usize, s: f32) -> Vec<Slot> {
+    let mid = (g.inner.0 + g.inner.1) / 2.0 * s;
+    let step = g.span(n);
+    (0..n)
+        .map(|i| {
+            let a = g.angle(i, n);
+            // A lone item is a whole ring; its content sits at the top.
+            let edges = (n > 1).then_some((a - step / 2.0, a + step / 2.0, g.gap * s));
+            let at = if n == 1 { vec2(0.0, -mid) } else { Vec2::angled(a) * mid };
+            Slot { region: Region { r_in: g.inner.0 * s, r_out: g.inner.1 * s, edges }, at }
+        })
+        .collect()
+}
+
+fn outer_slots(g: &Geometry, parent: usize, n: usize, children: usize, s: f32) -> Vec<Slot> {
+    let (start, each) = g.outer_layout(parent, n, children);
+    let mid = (g.outer.0 + g.outer.1) / 2.0 * s;
+    (0..children)
+        .map(|j| {
+            let a0 = start + each * j as f32;
+            let region = Region { r_in: g.outer.0 * s, r_out: g.outer.1 * s, edges: Some((a0, a0 + each, g.gap * s)) };
+            Slot { region, at: Vec2::angled(a0 + each / 2.0) * mid }
+        })
+        .collect()
+}
+
+/// `text` centred on x = 0, coloured when painted.
+fn centred(painter: &Painter, text: String, font: FontId) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(text, font, Color32::PLACEHOLDER, f32::INFINITY);
     job.halign = egui::Align::Center;
     painter.layout_job(job)
+}
+
+/// One centred line cut with an ellipsis at `width`.
+fn elide(painter: &Painter, text: &str, font: FontId, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_string(), font, Color32::PLACEHOLDER);
+    job.wrap = TextWrapping { max_width: width.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
+}
+
+/// `text` whole at `font`, on one line or else two balanced lines, if that
+/// is no wider than `width` allows for its height.
+fn try_fit(painter: &Painter, text: &str, font: &FontId, width: impl Fn(f32) -> f32) -> Option<Arc<Galley>> {
+    let fits = |g: &Galley| g.size().x <= width(g.size().y) + 0.5;
+    let one = centred(painter, text.to_string(), font.clone());
+    if fits(&one) {
+        return Some(one);
+    }
+    // Lines break at spaces only: Thai puts none between words, and cutting
+    // a word in two reads worse than a smaller size or an ellipsis.
+    let two = text
+        .match_indices(' ')
+        .map(|(i, _)| centred(painter, format!("{}\n{}", text[..i].trim_end(), text[i + 1..].trim_start()), font.clone()))
+        .min_by(|a, b| a.size().x.total_cmp(&b.size().x))?;
+    fits(&two).then_some(two)
+}
+
+/// Paints `galley` (laid out by `centred` or `elide`) with its top centre at `top`.
+fn paint_centred(painter: &Painter, top: Pos2, galley: Arc<Galley>, color: Color32) {
+    let at = pos2(top.x - galley.rect.center().x, top.y - galley.rect.min.y);
+    painter.galley(at, galley, color);
+}
+
+/// A wedge's icon and label, sized to its wedge.
+struct Fitted {
+    icon: Option<char>,
+    label: Option<Arc<Galley>>,
+    submenu: bool,
+    /// Content centre relative to the menu centre: the middle of the wedge,
+    /// or further out where a label needs the room.
+    at: Vec2,
+    /// Part of the name is cut off, or it didn't fit at all.
+    truncated: bool,
+    s: f32,
+}
+
+impl Fitted {
+    /// Icon, label and submenu dot stacked and centred on `pos` as a block,
+    /// so content of any height sits in the middle of its wedge.
+    fn paint(&self, painter: &Painter, pos: Pos2, color: Color32) {
+        let s = self.s;
+        let label_h = self.label.as_ref().map_or(0.0, |g| g.size().y);
+        let mut h = label_h;
+        if self.icon.is_some() {
+            h += ICON_SIZE * s + if self.label.is_some() { ICON_GAP * s } else { 0.0 };
+        }
+        if self.submenu {
+            h += (DOT_GAP + 2.0 * DOT_R) * s;
+        }
+        let mut y = pos.y - h / 2.0;
+        if let Some(glyph) = self.icon {
+            painter.text(pos2(pos.x, y + ICON_SIZE * s / 2.0), Align2::CENTER_CENTER, glyph, icon_font(ICON_SIZE * s), color);
+            y += ICON_SIZE * s + if self.label.is_some() { ICON_GAP * s } else { 0.0 };
+        }
+        if let Some(label) = &self.label {
+            paint_centred(painter, pos2(pos.x, y), label.clone(), color);
+            y += label_h;
+        }
+        if self.submenu {
+            painter.circle_filled(pos2(pos.x, y + (DOT_GAP + DOT_R) * s), DOT_R * s, color.gamma_multiply(0.7));
+        }
+    }
+}
+
+/// Fits a ring's labels into their slots. Every label gets the largest
+/// shared size at which all of them fit whole, one or two lines each; at
+/// the smallest size, what still doesn't fit is cut with an ellipsis (the
+/// hub shows the full name), or dropped beside an icon when only a
+/// character or two would show.
+fn fit_ring(painter: &Painter, items: &[Node], slots: &[Slot], s: f32) -> Vec<Fitted> {
+    let inset = LABEL_INSET * s;
+    let icon = |node: &Node| icon_glyph(&node.icon);
+    let font = |node: &Node, f: f32| FontId::proportional(if icon(node).is_some() { 12.5 } else { 17.0 } * f * s);
+    // Height the label shares its wedge with.
+    let extra = |node: &Node| {
+        let icon_h = if icon(node).is_some() { (ICON_SIZE + ICON_GAP) * s } else { 0.0 };
+        icon_h + if node.action.is_menu() { (DOT_GAP + 2.0 * DOT_R) * s } else { 0.0 }
+    };
+    let width = |node: &Node, slot: &Slot, h: f32| 2.0 * widest(slot, (h + extra(node)) / 2.0, inset).1;
+    let attempt = |f: f32| -> Vec<Option<Arc<Galley>>> {
+        items
+            .iter()
+            .zip(slots)
+            .map(|(node, slot)| match node.label.trim() {
+                "" => None,
+                text => try_fit(painter, text, &font(node, f), |h| width(node, slot, h)),
+            })
+            .collect()
+    };
+    let mut scale = SHRINK[0];
+    let mut fitted = attempt(scale);
+    for f in &SHRINK[1..] {
+        if items.iter().zip(&fitted).all(|(n, g)| g.is_some() || n.label.trim().is_empty()) {
+            break;
+        }
+        scale = *f;
+        fitted = attempt(scale);
+    }
+    items
+        .iter()
+        .zip(slots)
+        .zip(fitted)
+        .map(|((node, slot), galley)| {
+            let text = node.label.trim();
+            let (label, truncated) = match galley {
+                Some(g) => (Some(g), false),
+                None if text.is_empty() => (None, false),
+                None => {
+                    let font = font(node, scale);
+                    let h = centred(painter, text.to_string(), font.clone()).size().y;
+                    let w = width(node, slot, h);
+                    let keep = icon(node).is_none() || w >= 2.0 * font.size;
+                    (keep.then(|| elide(painter, text, font, w)), true)
+                }
+            };
+            // Labels stay in the middle of their wedges, in line with their
+            // siblings, unless they only fit further out.
+            let at = match &label {
+                Some(g) if g.size().x > 2.0 * room(&slot.region, slot.at, (g.size().y + extra(node)) / 2.0, inset) + 0.5 => {
+                    slot.at.normalized() * widest(slot, (g.size().y + extra(node)) / 2.0, inset).0
+                }
+                _ => slot.at,
+            };
+            Fitted { icon: icon(node), label, submenu: node.action.is_menu(), at, truncated, s }
+        })
+        .collect()
+}
+
+/// Whether the item at `path`, named `label`, would show cut short in the
+/// menu: in its own ring, or previewed in its parent's outer ring.
+pub fn label_truncated(painter: &Painter, menu: &MenuConfig, path: &[usize], label: &str) -> bool {
+    let g = Geometry::default();
+    let Some((&i, parent)) = path.split_last() else { return false };
+    let mut items = menu.level(parent).to_vec();
+    let Some(node) = items.get_mut(i) else { return false };
+    node.label = label.to_string();
+    let cut = |fitted: Vec<Fitted>| fitted.get(i).is_some_and(|f| f.truncated);
+    let mut truncated = cut(fit_ring(painter, &items, &inner_slots(&g, items.len(), 1.0), 1.0));
+    if let Some((&p, grand)) = parent.split_last() {
+        let slots = outer_slots(&g, p, menu.level(grand).len(), items.len(), 1.0);
+        truncated |= cut(fit_ring(painter, &items, &slots, OUTER_CONTENT));
+    }
+    truncated
 }
 
 fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -744,7 +999,9 @@ pub fn paint(ctx: &egui::Context, painter: &Painter, view: &View) {
         let (start, each) = g.outer_layout(p, n, children.len());
         let grow = ease_out(outer_t);
         let r_out = g.outer.0 + (g.outer.1 - g.outer.0) * grow;
-        for (j, child) in children.iter().enumerate() {
+        // Fitted to the full-grown ring so sizes hold still while it grows.
+        let fitted = fit_ring(painter, children, &outer_slots(&g, p, n, children.len(), s), s * OUTER_CONTENT);
+        for (j, content) in fitted.iter().enumerate() {
             let a0 = start + each * j as f32;
             let on = view.nav.highlight == Some(Target::Outer(p, j));
             let h = anim("child", p * 100 + j, on, 0.12);
@@ -756,15 +1013,18 @@ pub fn paint(ctx: &egui::Context, painter: &Painter, view: &View) {
                 sector(painter, c, a0, a0 + each, radii, g.gap * s, g.corner * s, Color32::TRANSPARENT, Stroke::new(2.0, colors::ACCENT));
             }
             let mid = (g.outer.0 + r_out) / 2.0 * ring_s;
-            let chord = 2.0 * mid * (each / 2.0).sin() - 12.0 * s;
             let fg = ring_fade(blend(colors::TEXT, colors::ON_ACCENT, h)).gamma_multiply(grow);
-            item_content(painter, c + Vec2::angled(a0 + each / 2.0) * mid, child, s * 0.86, chord, fg, child.action.is_menu());
+            // Moves out with the growing ring from where it is fitted.
+            let fitted_mid = (g.outer.0 + g.outer.1) / 2.0 * s;
+            content.paint(painter, c + content.at * (mid / fitted_mid), fg);
         }
     }
 
     // Inner ring: the current level.
     let step = g.span(n);
-    for (i, item) in items.iter().enumerate() {
+    let slots = inner_slots(&g, n, s);
+    let fitted = fit_ring(painter, items, &slots, s);
+    for (i, content) in fitted.iter().enumerate() {
         let a = g.angle(i, n);
         let a0 = a - step / 2.0;
         let on = matches!(view.nav.highlight, Some(Target::Inner(x)) if x == i);
@@ -779,34 +1039,11 @@ pub fn paint(ctx: &egui::Context, painter: &Painter, view: &View) {
         if view.selected == Some(Target::Inner(i)) {
             sector(painter, c, a0, a0 + step, radii, g.gap * s, g.corner * s, Color32::TRANSPARENT, Stroke::new(2.0, colors::ACCENT));
         }
-        let mid = (g.inner.0 + g.inner.1) / 2.0 * ring_s;
-        let chord = if n == 1 { 120.0 * s } else { 2.0 * mid * (step / 2.0).sin() - 14.0 * s };
         let fg = ring_fade(blend(colors::TEXT, colors::ON_ACCENT, h));
-        let pos = if n == 1 { c + vec2(0.0, -mid) } else { c + Vec2::angled(a) * mid };
-        item_content(painter, pos, item, s, chord.min(100.0 * s), fg, item.action.is_menu());
+        content.paint(painter, c + content.at * (ring_s / s), fg);
     }
 
     hub(painter, view, items, s, fade);
-}
-
-/// Icon over a label, centred on `pos`. Submenus get a small dot under the
-/// label as Orbital marks expandable wedges.
-fn item_content(painter: &Painter, pos: Pos2, node: &Node, s: f32, max_width: f32, color: Color32, submenu: bool) {
-    let label = fit_text(painter, &node.label, FontId::proportional(12.5 * s), color, max_width);
-    match icon_glyph(&node.icon) {
-        Some(glyph) => {
-            painter.text(pos - vec2(0.0, 9.0 * s), Align2::CENTER_CENTER, glyph, icon_font(19.0 * s), color);
-            painter.galley(pos + vec2(-label.size().x / 2.0, 6.0 * s), label, color);
-        }
-        None => {
-            // No icon: the label alone, larger (fits symbols and short words).
-            let big = fit_text(painter, &node.label, FontId::proportional(17.0 * s), color, max_width);
-            painter.galley(pos - big.size() / 2.0, big, color);
-        }
-    }
-    if submenu {
-        painter.circle_filled(pos + vec2(0.0, 26.0 * s), 1.8 * s, color.gamma_multiply(0.7));
-    }
 }
 
 fn hub(painter: &Painter, view: &View, items: &[Node], s: f32, fade: impl Fn(Color32) -> Color32) {
@@ -823,11 +1060,27 @@ fn hub(painter: &Painter, view: &View, items: &[Node], s: f32, fade: impl Fn(Col
         _ => None,
     };
     if let Some(node) = highlighted {
-        let title = fit_text(painter, &node.label, crate::theme::semibold(13.0 * s), fade(colors::TEXT), width);
-        let detail = fit_text(painter, &node.action.detail(view.lang), FontId::proportional(10.5 * s), fade(colors::TEXT_SECONDARY), width);
-        let h = title.size().y + detail.size().y;
-        painter.galley(c + vec2(-title.size().x / 2.0, -h / 2.0), title, colors::TEXT);
-        painter.galley(c + vec2(-detail.size().x / 2.0, -h / 2.0 + h - detail.size().y), detail, colors::TEXT_SECONDARY);
+        // The full name of a wedge cut short: shrunk or on two lines before
+        // it too takes an ellipsis, with the action's detail under it.
+        let disc = Region { r_in: 0.0, r_out: g.hub * s, edges: None };
+        let room = |h: f32| 2.0 * room(&disc, Vec2::ZERO, h / 2.0, LABEL_INSET * s);
+        let detail_font = FontId::proportional(10.5 * s);
+        let detail_text = node.action.detail(view.lang);
+        let detail_h = centred(painter, detail_text.clone(), detail_font.clone()).size().y;
+        let label = node.label.trim();
+        let title = [1.0, 0.92, 0.85]
+            .iter()
+            .find_map(|f| try_fit(painter, label, &crate::theme::semibold(13.0 * f * s), |h| room(h + detail_h)))
+            .unwrap_or_else(|| {
+                let font = crate::theme::semibold(13.0 * 0.85 * s);
+                let h = centred(painter, label.to_string(), font.clone()).size().y;
+                elide(painter, label, font, room(h + detail_h))
+            });
+        let detail = elide(painter, &detail_text, detail_font, room(title.size().y + detail_h));
+        let top = c.y - (title.size().y + detail.size().y) / 2.0;
+        let title_h = title.size().y;
+        paint_centred(painter, pos2(c.x, top), title, fade(colors::TEXT));
+        paint_centred(painter, pos2(c.x, top + title_h), detail, fade(colors::TEXT_SECONDARY));
         return;
     }
     if at_top {
@@ -836,20 +1089,38 @@ fn hub(painter: &Painter, view: &View, items: &[Node], s: f32, fade: impl Fn(Col
         painter.circle_stroke(c, 15.0 * s, Stroke::new(2.0 * s, ring));
         painter.line_segment([c + vec2(0.0, -7.0 * s), c + vec2(0.0, -12.0 * s)], Stroke::new(2.0 * s, ring));
         let caption = if on_hub { view.lang.pick("Close", "ปิด") } else { "KB1K" };
-        let label = fit_text(painter, caption, FontId::proportional(10.5 * s), fade(colors::TEXT_SECONDARY), width);
-        painter.galley(c + vec2(-label.size().x / 2.0, 22.0 * s), label, colors::TEXT_SECONDARY);
+        let label = elide(painter, caption, FontId::proportional(10.5 * s), width);
+        paint_centred(painter, c + vec2(0.0, 22.0 * s), label, fade(colors::TEXT_SECONDARY));
     } else {
         let parent = view.menu.node(&view.nav.path).map_or("", |n| n.label.as_str());
         let color = fade(if on_hub { colors::ACCENT } else { colors::TEXT });
         painter.text(c - vec2(0.0, 9.0 * s), Align2::CENTER_CENTER, ICON_BACK, icon_font(16.0 * s), color);
-        let label = fit_text(painter, parent, FontId::proportional(11.5 * s), fade(colors::TEXT_SECONDARY), width);
-        painter.galley(c + vec2(-label.size().x / 2.0, 6.0 * s), label, colors::TEXT_SECONDARY);
+        let label = elide(painter, parent.trim(), FontId::proportional(11.5 * s), width);
+        paint_centred(painter, c + vec2(0.0, 6.0 * s), label, fade(colors::TEXT_SECONDARY));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_room_follows_wedge_shape() {
+        let g = Geometry::default();
+        let slots = inner_slots(&g, 12, 1.0);
+        let width = |i: usize| 2.0 * room(&slots[i].region, slots[i].at, 15.0, LABEL_INSET);
+        // A level line crosses the top wedge along its narrow chord but the
+        // side wedge along its depth.
+        assert!(width(0) > 10.0 && width(0) < 45.0, "{}", width(0));
+        assert!((width(3) - width(9)).abs() < 0.5);
+        // Further out the wedge is wider.
+        let (r, hw) = widest(&slots[0], 15.0, LABEL_INSET);
+        assert!(r > slots[0].at.length() && 2.0 * hw > width(0) + 10.0, "{r} {hw}");
+        // Too tall for the ring: no room at all.
+        assert_eq!(room(&slots[3].region, slots[3].at, 60.0, LABEL_INSET), 0.0);
+        let lone = inner_slots(&g, 1, 1.0);
+        assert!(room(&lone[0].region, lone[0].at, 15.0, LABEL_INSET) > 50.0);
+    }
 
     #[test]
     fn parses_shortcuts() {
