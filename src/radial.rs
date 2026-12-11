@@ -171,14 +171,10 @@ impl MenuConfig {
                 node(l("Task Manager", "Task Manager"), "pulse", open("taskmgr.exe")),
                 node(l("Settings", "การตั้งค่า"), "settings", open("ms-settings:")),
             ]),
-            menu(l("Windows", "หน้าต่าง"), "window", vec![
-                node(l("Task view", "มุมมองงาน"), "taskview", keys("Win+Tab")),
-                node(l("Snap left", "ชิดซ้าย"), "dock-left", keys("Win+Left")),
-                node(l("Maximize", "ขยายเต็ม"), "maximize", keys("Win+Up")),
-                node(l("Snap right", "ชิดขวา"), "dock-right", keys("Win+Right")),
-                node(l("Minimize", "ย่อ"), "minimize", keys("Win+Down")),
-                node(l("Desktop", "เดสก์ท็อป"), "desktop", keys("Win+D")),
-                node(l("Close", "ปิด"), "close", keys("Alt+F4")),
+            menu(l("Shortcuts", "คีย์ลัด"), "keyboard", vec![
+                node(l("Shortcut C", "คีย์ลัด C"), "keyboard", keys("Ctrl+Shift+Alt+C")),
+                node(l("Shortcut M", "คีย์ลัด M"), "keyboard", keys("Ctrl+Shift+Alt+M")),
+                node(l("Shortcut R", "คีย์ลัด R"), "keyboard", keys("Ctrl+Shift+Alt+R")),
             ]),
             menu(l("Media", "สื่อ"), "music", vec![
                 node(l("Play / Pause", "เล่น / หยุด"), "play", keys("MediaPlayPause")),
@@ -302,6 +298,67 @@ pub fn parse_keys(s: &str) -> Result<Vec<u16>, String> {
 
 pub fn keys_label(vks: &[u16]) -> String {
     vks.iter().map(|&vk| key_display(vk)).collect::<Vec<_>>().join(" + ")
+}
+
+/// Modifier names in the order shortcuts are written.
+pub const MODIFIERS: [&str; 4] = ["Ctrl", "Shift", "Alt", "Win"];
+
+/// A shortcut as modifier flags plus at most one other key, for the
+/// point-and-click editor. `None` when it doesn't parse or has more keys.
+pub fn split_keys(s: &str) -> Option<([bool; 4], Option<u16>)> {
+    if s.trim().is_empty() {
+        return Some(([false; 4], None));
+    }
+    let vks = parse_keys(s).ok()?;
+    let mut mods = [false; 4];
+    let mut key = None;
+    for vk in vks {
+        match MODIFIER_KEYS.iter().position(|m| m.1 == vk) {
+            Some(i) => mods[i] = true,
+            None if key.is_none() => key = Some(vk),
+            None => return None,
+        }
+    }
+    Some((mods, key))
+}
+
+/// Writes a shortcut back as `Ctrl+Shift+S`.
+pub fn join_keys(mods: [bool; 4], key: Option<u16>) -> String {
+    let names = MODIFIERS.iter().zip(mods).filter(|(_, on)| *on).map(|(m, _)| m.to_string());
+    names.chain(key.map(key_display)).collect::<Vec<_>>().join("+")
+}
+
+/// Every non-modifier key the editor offers, with its name.
+pub fn key_choices() -> Vec<(u16, String)> {
+    let letters = (b'A'..=b'Z').chain(b'0'..=b'9').map(|c| c as u16);
+    let fkeys = 0x70..=0x87;
+    let named = NAMED_KEYS.iter().map(|k| k.1);
+    letters.chain(fkeys).chain(named).map(|vk| (vk, key_display(vk))).collect()
+}
+
+/// Virtual-key code of a key pressed in the app window.
+pub fn egui_key_code(key: egui::Key) -> Option<u16> {
+    use egui::Key::*;
+    let name = match key {
+        ArrowLeft => "Left",
+        ArrowRight => "Right",
+        ArrowUp => "Up",
+        ArrowDown => "Down",
+        Escape => "Esc",
+        Minus => "-",
+        Equals | Plus => "=",
+        Comma => ",",
+        Period => ".",
+        Slash => "/",
+        Semicolon => ";",
+        Quote => "'",
+        Backtick => "`",
+        OpenBracket => "[",
+        CloseBracket => "]",
+        Backslash => "\\",
+        other => other.name(),
+    };
+    key_code(name)
 }
 
 // ------------------------------------------------------------------ icons --
@@ -802,6 +859,11 @@ mod tests {
         assert_eq!(parse_keys("F20").unwrap(), vec![0x83]);
         assert_eq!(parse_keys("PlayPause").unwrap(), vec![0xB3]);
         assert_eq!(parse_keys("Win+.").unwrap(), vec![0x5B, 0xBE]);
+        assert_eq!(split_keys("ctrl+alt+shift+c"), Some(([true, true, true, false], Some(0x43))));
+        assert_eq!(join_keys([true, true, true, false], Some(0x43)), "Ctrl+Shift+Alt+C");
+        assert_eq!(split_keys("Ctrl+K+C"), None);
+        assert_eq!(egui_key_code(egui::Key::ArrowLeft), Some(0x25));
+        assert_eq!(egui_key_code(egui::Key::F13), Some(0x7C));
         assert!(parse_keys("Ctrl+Nope").is_err());
         assert!(parse_keys("").is_err());
     }

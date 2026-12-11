@@ -8,9 +8,8 @@ A native Windows configurator for the **FiiO KB1K** macro pad that replaces the 
 
 ### ✨ Features
 
-- **Keys & knob** — shortcuts (up to 3 keys + modifiers, with **Record** from your keyboard), media/system keys, mouse, tap/hold, type text, type password, Fn layers
-- **5 layers** per key (Base + Fn 1–4)
-- **Lighting** — effect, color / color table, speed and trigger, per layer
+- **Keys & knob** — shortcuts (up to 3 keys + modifiers, with **Record** from your keyboard), media/system keys, mouse, tap/hold, type text, type password
+- **Lighting** — effect, color / color table, speed and trigger
 - **Texts** (128 slots, Thai supported) and **passwords** (64 slots)
 - **Device** — rename, debounce time, firmware and serial info
 - **Import / export** profiles as JSON (passwords are never exported)
@@ -57,7 +56,7 @@ Consider code-signing the exe so SmartScreen does not warn on first launch.
 cargo run --release
 ```
 
-Plug in the KB1K — it is detected automatically. Pick a key (or knob half), choose a layer, and set its action.
+Plug in the KB1K — it is detected automatically. Pick a key (or knob half) and set its action. Only the base layer is edited; the device's Fn layers are left as they are.
 
 > [!IMPORTANT]
 > Changes apply to the pad immediately but live only in its RAM. Press **Save to device** to write them to flash, otherwise they are lost when the pad is unplugged — the same model as the web configurator.
@@ -85,7 +84,7 @@ Pressing the knob opens a pie menu centred on the mouse pointer, styled after Or
 | Go back | Click the centre, right-click, or press Backspace |
 | Close | Esc, click outside, or press the knob with nothing highlighted |
 
-Items can open an app, file, folder, website or `shell:` / `ms-settings:` link, send a keyboard shortcut (`Ctrl+Shift+S`, `MediaPlayPause`), type text (Thai works), or lock the PC. Edit them in the tab's live preview, or as JSON in `%APPDATA%\KB1K Configurator\data\radial-menu.json` (**Open file**, then **Reload**).
+Items can open an app, file, folder, website or `shell:` / `ms-settings:` link, send a keyboard shortcut (`Ctrl+Shift+S`, `MediaPlayPause`), type text (Thai works), or lock the PC. Edit them in the tab's live preview and the list under it (**+ Add shortcut** adds one; **Edit shortcut** records it from the keyboard or lets you pick Ctrl / Shift / Alt / Win and a key, then **Save shortcut**; **Delete** asks for a second click), or as JSON in `%APPDATA%\KB1K Configurator\data\radial-menu.json` (**Open file**, then **Reload**).
 
 > [!NOTE]
 > The menu only works while the app runs. With the radial menu on, closing the window keeps it in the tray; use the tray icon's **Quit** to exit. The menu window never takes focus, so shortcuts and text go to the app you were using.

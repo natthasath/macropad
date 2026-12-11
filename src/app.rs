@@ -13,7 +13,6 @@ use crate::theme;
 use crate::protocol::{self, Key, KeyFunction, LightStep};
 use crate::win;
 
-const LAYERS: usize = 5;
 const POLL: Duration = Duration::from_millis(1500);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -75,7 +74,6 @@ pub struct App {
     conn: Conn,
     tab: Tab,
     selected: u8,
-    layer: usize,
     /// Changes were sent to the device but not committed to flash yet.
     unsaved: bool,
     status: Option<(String, bool, Instant)>,
@@ -95,6 +93,10 @@ pub struct App {
     preview: Nav,
     preview_selected: Option<Target>,
     confirm_reset: bool,
+    /// The menu item whose shortcut is being changed.
+    shortcut_edit: Option<ShortcutEdit>,
+    /// Menu item waiting for a second click on Delete.
+    confirm_delete: Option<Vec<usize>>,
     /// Quit was asked for (from the tray), so closing must not just hide.
     quitting: bool,
 }
@@ -122,7 +124,6 @@ impl App {
             conn: Conn::Searching { next_try: Instant::now(), error: None },
             tab: Tab::Keys,
             selected: 0,
-            layer: 0,
             unsaved: false,
             status: None,
             capture: None,
@@ -140,6 +141,8 @@ impl App {
             preview: Nav::default(),
             preview_selected: None,
             confirm_reset: false,
+            shortcut_edit: None,
+            confirm_delete: None,
             quitting: false,
         }
     }
@@ -591,21 +594,6 @@ impl App {
         theme::hint(ui, hint);
         ui.add_space(16.0);
     }
-
-    fn layer_picker(&mut self, ui: &mut egui::Ui) {
-        let options: Vec<(usize, String)> = (0..LAYERS)
-            .map(|l| (l, if l == 0 { self.t("Base", "หลัก").to_string() } else { format!("Fn {l}") }))
-            .collect();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(self.t("Layer", "เลเยอร์")).color(theme::palette(ui).muted));
-            theme::segmented(ui, &mut self.layer, &options);
-        })
-        .response
-        .on_hover_text(self.t(
-            "Layers 1–4 become active while a key set to “Fn layer” is held, or after “Switch layer”.",
-            "เลเยอร์ 1–4 จะทำงานเมื่อกดค้างปุ่มที่ตั้งเป็น “เลเยอร์ Fn” หรือหลังกดปุ่ม “สลับเลเยอร์”",
-        ));
-    }
 }
 
 // ---------------------------------------------------------------- layout --
@@ -763,12 +751,11 @@ impl App {
         self.page_header(
             ui,
             self.t("Keys", "ปุ่ม"),
-            self.t("Pick a key or a knob half, then choose what it does on each layer.", "เลือกปุ่มหรือด้านของลูกบิด แล้วกำหนดการทำงานในแต่ละเลเยอร์"),
+            self.t("Pick a key or a knob half, then choose what it does.", "เลือกปุ่มหรือด้านของลูกบิด แล้วกำหนดการทำงาน"),
         );
-        self.layer_picker(ui);
-        ui.add_space(12.0);
         let lang = self.lang;
-        let layer = self.layer;
+        // Only the base layer is used; Fn layers are left untouched on the device.
+        let layer = 0;
         let radial = self.radial;
         let clicked = theme::card(ui, |ui| {
             self.pad_view(ui, |k| {
@@ -794,10 +781,9 @@ impl App {
         let texts: Vec<String> = state.texts.iter().map(|t| t.content.clone()).collect();
         let pwd_count = state.passwords.len();
 
-        let layer_name = if layer == 0 { self.t("Base layer", "เลเยอร์หลัก").to_string() } else { format!("Fn {layer}") };
         let mut f = current;
         theme::card(ui, |ui| {
-            editor_title(ui, &title, &layer_name);
+            editor_title(ui, &title, "");
             self.function_editor(ui, &mut f, &texts, pwd_count);
         });
         if f != current {
@@ -815,7 +801,8 @@ impl App {
                 .selected_text(kind.label(lang))
                 .show_ui(ui, |ui| {
                     for k in ActionKind::ALL {
-                        if k == ActionKind::Advanced && kind != ActionKind::Advanced {
+                        let hidden = matches!(k, ActionKind::Advanced | ActionKind::FnHold | ActionKind::FnSwitch);
+                        if hidden && k != kind {
                             continue;
                         }
                         if ui.selectable_label(k == kind, k.label(lang)).clicked() && k != kind {
@@ -932,14 +919,11 @@ impl App {
                     ui.end_row();
                 }
                 ActionKind::FnHold | ActionKind::FnSwitch => {
-                    ui.label(self.t("Layer", "เลเยอร์"));
-                    egui::ComboBox::from_id_salt("fn_layer")
-                        .selected_text(layer_name(f.values[0], lang))
-                        .show_ui(ui, |ui| {
-                            for l in 0..LAYERS as u8 {
-                                ui.selectable_value(&mut f.values[0], l, layer_name(l, lang));
-                            }
-                        });
+                    ui.label("");
+                    ui.label(RichText::new(self.t(
+                        "Fn layers are not used any more. Pick another action for this key.",
+                        "ไม่ได้ใช้เลเยอร์ Fn แล้ว เลือกการทำงานอื่นให้ปุ่มนี้",
+                    )).weak());
                     ui.end_row();
                 }
                 ActionKind::Advanced => {
@@ -1012,10 +996,6 @@ fn editor_title(ui: &mut egui::Ui, title: &str, context: &str) {
     ui.add_space(8.0);
 }
 
-fn layer_name(l: u8, lang: Lang) -> String {
-    if l == 0 { lang.pick("Base", "หลัก").into() } else { format!("Fn {l}") }
-}
-
 fn bit_checkbox(ui: &mut egui::Ui, bits: &mut u8, bit: u8, label: &str) {
     let mut on = *bits & bit != 0;
     if ui.checkbox(&mut on, label).changed() {
@@ -1061,17 +1041,15 @@ impl App {
         self.page_header(
             ui,
             self.t("Lighting", "ไฟ"),
-            self.t("Each key has its own light with a separate effect per layer.", "แต่ละปุ่มมีไฟของตัวเอง และตั้งเอฟเฟกต์แยกตามเลเยอร์ได้"),
+            self.t("Each key has its own light.", "แต่ละปุ่มมีไฟของตัวเอง"),
         );
         let Some(lights) = self.state().map(|s| s.lights.clone()) else { return };
         if lights.is_empty() {
             theme::hint(ui, self.t("This device has no configurable lighting.", "อุปกรณ์นี้ไม่มีไฟที่ปรับได้"));
             return;
         }
-        self.layer_picker(ui);
-        ui.add_space(12.0);
         let lang = self.lang;
-        let layer = self.layer;
+        let layer = 0;
         let clicked = theme::card(ui, |ui| {
             self.pad_view(ui, |k| match lights.iter().find(|l| l.id == k.id) {
                 Some(l) => {
@@ -1095,10 +1073,9 @@ impl App {
         };
         let (id, current) = (light.id, light.steps[layer].clone());
         let title = format!("{} — {}", self.t("Light", "ไฟ"), key_name(&state.keys, id, lang));
-        let layer_label = if layer == 0 { self.t("Base layer", "เลเยอร์หลัก").to_string() } else { format!("Fn {layer}") };
         let mut s = current.clone();
         theme::card(ui, |ui| {
-            editor_title(ui, &title, &layer_label);
+            editor_title(ui, &title, "");
             light_editor(ui, &mut s, lang);
         });
         if s != current {
@@ -1399,6 +1376,134 @@ const ACTION_KINDS: [(&str, &str); 5] = [
     ("Lock computer", "ล็อกเครื่อง"),
 ];
 
+const NEW_SHORTCUT: (&str, &str) = ("New shortcut", "คีย์ลัดใหม่");
+
+/// A shortcut being changed: edits go to `draft` until Save.
+struct ShortcutEdit {
+    path: Vec<usize>,
+    draft: String,
+    /// The next key press in the window becomes the shortcut.
+    listening: bool,
+}
+
+impl ShortcutEdit {
+    fn start(path: Vec<usize>, draft: String) -> Self {
+        Self { path, draft, listening: true }
+    }
+}
+
+/// A shortcut drawn as key caps, e.g. [Ctrl] + [Shift] + [C].
+fn keycaps(ui: &mut egui::Ui, keys: &str, lang: Lang) {
+    let p = theme::palette(ui);
+    let vks = match radial::parse_keys(keys) {
+        Ok(vks) => vks,
+        Err(_) if keys.trim().is_empty() => {
+            ui.label(RichText::new(lang.pick("Not set", "ยังไม่ได้ตั้ง")).size(13.0).color(p.muted));
+            return;
+        }
+        Err(_) => {
+            ui.label(RichText::new(keys).size(13.0).color(p.error));
+            return;
+        }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, &vk) in vks.iter().enumerate() {
+            if i > 0 {
+                ui.label(RichText::new("+").size(12.0).color(p.muted));
+            }
+            egui::Frame::new()
+                .fill(p.surface_subtle)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| ui.label(RichText::new(radial::keys_label(&[vk])).size(13.0).color(p.foreground)));
+        }
+    });
+}
+
+/// The shortcut being edited: key caps, listening for a key press, or
+/// picking modifiers and a key by hand.
+fn shortcut_draft_editor(ui: &mut egui::Ui, e: &mut ShortcutEdit, lang: Lang) {
+    let p = theme::palette(ui);
+    let border = if e.listening { p.accent } else { p.border };
+    egui::Frame::new()
+        .fill(p.input_background)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                keycaps(ui, &e.draft, lang);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if e.listening {
+                        ui.label(RichText::new(lang.pick("Press the shortcut now… (Esc to stop)", "กดคีย์ลัดบนคีย์บอร์ดได้เลย… (Esc หยุด)")).size(13.0).color(p.accent));
+                    }
+                });
+            });
+        });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let text = if e.listening { lang.pick("Stop recording", "หยุดบันทึก") } else { lang.pick("⌨ Record from keyboard", "⌨ บันทึกจากคีย์บอร์ด") };
+        if ui.add(egui::Button::selectable(e.listening, text).corner_radius(theme::PILL)).clicked() {
+            e.listening = !e.listening;
+        }
+    });
+    if e.listening {
+        return;
+    }
+    // Point-and-click for the usual "modifiers + one key".
+    if let Some((mut mods, mut key)) = radial::split_keys(&e.draft) {
+        ui.horizontal(|ui| {
+            for (i, name) in radial::MODIFIERS.iter().enumerate() {
+                if ui.add(egui::Button::selectable(mods[i], *name).corner_radius(theme::PILL)).clicked() {
+                    mods[i] = !mods[i];
+                }
+            }
+            ui.label("+");
+            let text = key.map_or(lang.pick_owned("Key…", "ปุ่ม…"), |vk| radial::keys_label(&[vk]));
+            egui::ComboBox::from_id_salt("radial_key").width(120.0).height(320.0).selected_text(text).show_ui(ui, |ui| {
+                ui.selectable_value(&mut key, None, lang.pick("None", "ไม่มี"));
+                for (vk, name) in radial::key_choices() {
+                    ui.selectable_value(&mut key, Some(vk), name);
+                }
+            });
+        });
+        if radial::split_keys(&e.draft) != Some((mods, key)) {
+            e.draft = radial::join_keys(mods, key);
+        }
+    }
+    ui.add(text_input(&mut e.draft).hint_text("Ctrl+Shift+S"));
+    match radial::parse_keys(&e.draft) {
+        Err(err) if !e.draft.trim().is_empty() => {
+            ui.label(RichText::new(err).size(13.0).color(p.error));
+        }
+        _ => theme::hint(ui, lang.pick(
+            "Or type it joined with +: Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
+            "หรือพิมพ์เชื่อมด้วย + เช่น Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
+        )),
+    }
+}
+
+/// The shortcut pressed in the app window this frame: `Some(None)` when Esc
+/// cancels, `None` while nothing usable was pressed.
+fn recorded_keys(ui: &egui::Ui) -> Option<Option<String>> {
+    let (key, mods) = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+            _ => None,
+        })
+    })?;
+    if key == egui::Key::Escape && mods.is_none() {
+        return Some(None);
+    }
+    let vk = radial::egui_key_code(key)?;
+    // egui doesn't report the Windows key, so ask the system.
+    let win = win::key_down(0x5B) || win::key_down(0x5C);
+    Some(Some(radial::join_keys([mods.ctrl, mods.shift, mods.alt, win], Some(vk))))
+}
+
 fn action_kind(a: &radial::Action) -> usize {
     match a {
         radial::Action::Menu { .. } => 0,
@@ -1583,6 +1688,9 @@ impl App {
                 if ui.add_enabled(room, egui::Button::new(self.t("+ Add item", "+ เพิ่มรายการ")).corner_radius(theme::PILL)).clicked() {
                     added = Some(radial::Node { label: lang.pick_owned("New item", "รายการใหม่"), icon: "star".into(), action: default_action(1) });
                 }
+                if ui.add_enabled(room, egui::Button::new(self.t("+ Add shortcut", "+ เพิ่มคีย์ลัด")).corner_radius(theme::PILL)).clicked() {
+                    added = Some(radial::Node { label: lang.pick_owned(NEW_SHORTCUT.0, NEW_SHORTCUT.1), icon: "keyboard".into(), action: default_action(2) });
+                }
                 if ui.add_enabled(room, egui::Button::new(self.t("+ Add submenu", "+ เพิ่มเมนูย่อย")).corner_radius(theme::PILL)).clicked() {
                     added = Some(radial::Node { label: lang.pick_owned("New menu", "เมนูใหม่"), icon: "apps".into(), action: default_action(0) });
                 }
@@ -1621,12 +1729,20 @@ impl App {
                         Some(Target::Inner(i)) => i + 1,
                         _ => level.len(),
                     };
+                    let record = matches!(node.action, radial::Action::Keys { .. });
                     level.insert(at, node);
                     self.preview_selected = Some(Target::Inner(at));
+                    // A new shortcut starts out listening for its keys.
+                    if record {
+                        self.shortcut_edit = Some(ShortcutEdit::start([path.as_slice(), &[at]].concat(), String::new()));
+                    }
                     self.menu_changed();
                 }
             }
         });
+
+        ui.add_space(16.0);
+        self.menu_items_card(ui);
 
         if let Some(Target::Inner(i)) = self.preview_selected {
             let mut path = self.preview.path.clone();
@@ -1635,6 +1751,100 @@ impl App {
                 ui.add_space(16.0);
                 self.item_editor(ui, &path);
             }
+        }
+    }
+
+    /// The open menu level as a list, with edit and delete on every row.
+    fn menu_items_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let level = self.preview.path.clone();
+        let items = self.menu.level(&level).to_vec();
+        let (mut select, mut edit_keys, mut open, mut delete) = (None, None, None, None);
+        theme::card(ui, |ui| {
+            let p = theme::palette(ui);
+            editor_title(ui, self.t("Items in this menu", "รายการในเมนูนี้"), &self.breadcrumb(&level));
+            if items.is_empty() {
+                theme::hint(ui, self.t("Nothing here yet. Use + Add shortcut above.", "ยังไม่มีรายการ กด + เพิ่มคีย์ลัด ด้านบน"));
+            }
+            for (i, n) in items.iter().enumerate() {
+                let path = [level.as_slice(), &[i]].concat();
+                let selected = self.preview_selected == Some(Target::Inner(i));
+                let fill = if selected { p.accent_soft } else { Color32::TRANSPARENT };
+                egui::Frame::new().fill(fill).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let glyph = radial::icon_glyph(&n.icon).map(String::from).unwrap_or_default();
+                        let icon = RichText::new(glyph).font(radial::icon_font(16.0)).color(p.text_secondary);
+                        ui.add_sized([22.0, 22.0], egui::Label::new(icon));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let confirm = self.confirm_delete.as_deref() == Some(path.as_slice());
+                            let text = RichText::new(if confirm { self.t("Confirm delete", "ยืนยันลบ") } else { self.t("Delete", "ลบ") }).color(p.error);
+                            if ui.add(egui::Button::new(text).frame_when_inactive(false).corner_radius(theme::PILL)).clicked() {
+                                delete = Some(i);
+                            }
+                            match &n.action {
+                                radial::Action::Keys { .. } => {
+                                    if theme::outline_button(ui, self.t("Edit shortcut", "แก้ไขคีย์ลัด")).clicked() {
+                                        edit_keys = Some(i);
+                                    }
+                                }
+                                radial::Action::Menu { .. } => {
+                                    if theme::outline_button(ui, self.t("Open", "เปิด")).clicked() {
+                                        open = Some(i);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if theme::ghost_button(ui, self.t("Edit", "แก้ไข")).clicked() {
+                                select = Some(i);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let name = egui::Label::new(RichText::new(&n.label).color(p.foreground)).sense(Sense::click()).truncate();
+                                if ui.add(name).clicked() {
+                                    select = Some(i);
+                                }
+                                ui.add_space(8.0);
+                                match &n.action {
+                                    radial::Action::Keys { keys } => keycaps(ui, keys, lang),
+                                    other => {
+                                        ui.add(egui::Label::new(RichText::new(other.detail(lang)).size(12.5).color(p.muted)).truncate());
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            }
+        });
+
+        if let Some(i) = delete {
+            let path = [level.as_slice(), &[i]].concat();
+            if self.confirm_delete.as_deref() == Some(path.as_slice()) {
+                if let Some(items) = self.menu.level_mut(&level) {
+                    items.remove(i);
+                }
+                self.confirm_delete = None;
+                self.preview_selected = None;
+                self.shortcut_edit = None;
+                self.menu_changed();
+            } else {
+                self.confirm_delete = Some(path);
+            }
+        } else if select.or(edit_keys).or(open).is_some() {
+            self.confirm_delete = None;
+        }
+        if let Some(i) = select.or(edit_keys) {
+            self.preview_selected = Some(Target::Inner(i));
+        }
+        if let Some(i) = edit_keys {
+            if let Some(radial::Action::Keys { keys }) = items.get(i).map(|n| &n.action) {
+                self.shortcut_edit = Some(ShortcutEdit::start([level.as_slice(), &[i]].concat(), keys.clone()));
+            }
+        }
+        if let Some(i) = open {
+            self.preview.path.push(i);
+            self.preview.level_changed = Some((ui.input(|i| i.time), true));
+            self.preview_selected = None;
         }
     }
 
@@ -1713,6 +1923,9 @@ impl App {
         // -1 / 1 move, 0 delete.
         let mut op: Option<i32> = None;
         let mut test = false;
+        // Editing another item's shortcut is dropped when this one is shown.
+        let mut edit = self.shortcut_edit.take().filter(|e| e.path == path);
+        let (mut start_edit, mut finish_edit) = (false, false);
 
         theme::card(ui, |ui| {
             let p = theme::palette(ui);
@@ -1779,17 +1992,29 @@ impl App {
                     }
                     radial::Action::Keys { keys } => {
                         ui.label(self.t("Shortcut", "คีย์ลัด"));
-                        ui.vertical(|ui| {
-                            ui.add(text_input(keys).hint_text("Ctrl+Shift+S"));
-                            match radial::parse_keys(keys) {
-                                Ok(vks) => theme::hint(ui, &format!("✓ {}", radial::keys_label(&vks))),
-                                Err(_) if keys.trim().is_empty() => theme::hint(ui, lang.pick(
-                                    "Join keys with +: Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
-                                    "เชื่อมปุ่มด้วย + เช่น Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
-                                )),
-                                Err(e) => {
-                                    ui.label(RichText::new(e).size(13.0).color(p.error));
-                                }
+                        ui.vertical(|ui| match &mut edit {
+                            Some(e) => {
+                                shortcut_draft_editor(ui, e, lang);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let valid = radial::parse_keys(&e.draft).is_ok();
+                                    if theme::primary_button(ui, lang.pick("Save shortcut", "บันทึกคีย์ลัด"), valid).clicked() {
+                                        *keys = e.draft.trim().to_string();
+                                        finish_edit = true;
+                                    }
+                                    if theme::ghost_button(ui, lang.pick("Cancel", "ยกเลิก")).clicked() {
+                                        finish_edit = true;
+                                    }
+                                });
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    keycaps(ui, keys, lang);
+                                    ui.add_space(8.0);
+                                    if theme::outline_button(ui, lang.pick("Edit shortcut", "แก้ไขคีย์ลัด")).clicked() {
+                                        start_edit = true;
+                                    }
+                                });
                             }
                         });
                         ui.end_row();
@@ -1823,6 +2048,26 @@ impl App {
             });
         });
 
+        if let Some(e) = &mut edit {
+            if e.listening {
+                match recorded_keys(ui) {
+                    Some(Some(k)) => {
+                        e.draft = k;
+                        e.listening = false;
+                    }
+                    Some(None) => e.listening = false,
+                    None => {}
+                }
+            }
+        }
+        if start_edit {
+            if let radial::Action::Keys { keys } = &node.action {
+                edit = Some(ShortcutEdit::start(path.to_vec(), keys.clone()));
+            }
+        }
+        if !finish_edit {
+            self.shortcut_edit = edit;
+        }
         if test {
             if let Err(e) = node.action.run() {
                 self.notify(e, true);
