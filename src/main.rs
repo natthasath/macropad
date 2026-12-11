@@ -9,6 +9,9 @@ fn main() -> eframe::Result {
             .with_title("KB1K Configurator")
             .with_inner_size([1040.0, 800.0])
             .with_min_inner_size([820.0, 560.0])
+            // Gives the GL context an alpha channel so the radial menu
+            // window can be see-through; the main window paints opaque.
+            .with_transparent(true)
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
                 width: 64,
@@ -45,6 +48,10 @@ fn single_instance() -> bool {
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return true;
+    }
+    // The first copy may be hidden in the tray; bring it back instead.
+    if kb1k_config::win::signal_running_instance() {
+        return false;
     }
     let text = wide("KB1K Configurator เปิดอยู่แล้ว\nKB1K Configurator is already running.");
     let caption = wide("KB1K Configurator");

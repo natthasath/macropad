@@ -191,6 +191,14 @@ fn install_fonts(ctx: &egui::Context) {
             .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
         ctx.add_font(FontInsert::new("symbols", egui::FontData::from_owned(bytes), families.to_vec()));
     }
+    // Radial menu icons: Segoe Fluent Icons (Windows 11), else MDL2 Assets.
+    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        if let Ok(bytes) = std::fs::read(dir.join("Fonts").join(file)) {
+            let family = InsertFontFamily { family: FontFamily::Name("icons".into()), priority: FontPriority::Highest };
+            ctx.add_font(FontInsert::new("icons", egui::FontData::from_owned(bytes), vec![family]));
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- widgets --

@@ -1,0 +1,857 @@
+//! Radial (pie) menu opened by the knob press: the menu tree and where it is
+//! stored, donut-sector geometry, painting, and navigation.
+//!
+//! The look follows Orbital for macOS: a dark hub, one ring of wedges for the
+//! current level, and an outer ring that previews the children of the
+//! highlighted wedge. Entering a submenu swaps it into the inner ring, so
+//! menus nest to any depth.
+
+use std::f32::consts::{PI, TAU};
+use std::path::PathBuf;
+
+use egui::epaint::{Mesh, PathShape, PathStroke};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{Align2, Color32, FontFamily, FontId, Id, Painter, Pos2, Shape, Stroke, Vec2, pos2, vec2};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::Lang;
+
+/// Most items one level can hold; more would make wedges too thin to hit.
+pub const MAX_ITEMS: usize = 12;
+
+// ------------------------------------------------------------------ model --
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub label: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(flatten)]
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    /// A submenu.
+    Menu { items: Vec<Node> },
+    /// App, file, folder, website, `shell:` or `ms-settings:` target.
+    Open {
+        target: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        args: String,
+    },
+    /// Keyboard shortcut such as `Ctrl+Shift+S` or `MediaPlayPause`.
+    Keys { keys: String },
+    /// Typed into the focused app.
+    Text { text: String },
+    Lock,
+}
+
+impl Action {
+    pub fn children(&self) -> &[Node] {
+        match self {
+            Action::Menu { items } => items,
+            _ => &[],
+        }
+    }
+
+    pub fn is_menu(&self) -> bool {
+        matches!(self, Action::Menu { .. })
+    }
+
+    /// One-line summary shown in the hub while the item is highlighted.
+    pub fn detail(&self, lang: Lang) -> String {
+        match self {
+            Action::Menu { items } => format!("{} {}", items.len(), lang.pick("items", "รายการ")),
+            Action::Open { target, .. } => target.clone(),
+            Action::Keys { keys } => parse_keys(keys).map(|k| keys_label(&k)).unwrap_or_else(|_| keys.clone()),
+            Action::Text { text } => format!("“{}”", text.lines().next().unwrap_or("")),
+            Action::Lock => lang.pick("Lock this PC", "ล็อกเครื่อง").into(),
+        }
+    }
+
+    pub fn run(&self) -> Result<(), String> {
+        match self {
+            Action::Menu { .. } => {}
+            Action::Open { target, args } => crate::win::shell_open(target, args),
+            Action::Keys { keys } => crate::win::send_keys(&parse_keys(keys)?),
+            Action::Text { text } => crate::win::type_text(text),
+            Action::Lock => crate::win::lock_workstation(),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MenuConfig {
+    pub format: u32,
+    pub items: Vec<Node>,
+}
+
+impl MenuConfig {
+    pub fn path() -> Option<PathBuf> {
+        eframe::storage_dir("KB1K Configurator").map(|d| d.join("radial-menu.json"))
+    }
+
+    /// Reads the saved menu, writing the default one on first run. A file
+    /// that fails to parse is left untouched so hand edits are not lost.
+    pub fn load(lang: Lang) -> (Self, Option<String>) {
+        let Some(path) = Self::path() else { return (Self::default_for(lang), None) };
+        match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<MenuConfig>(&s) {
+                Ok(cfg) => (cfg, None),
+                Err(e) => (Self::default_for(lang), Some(format!("{}: {e}", path.display()))),
+            },
+            Err(_) => {
+                let cfg = Self::default_for(lang);
+                let _ = cfg.save();
+                (cfg, None)
+            }
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::path().ok_or_else(|| anyhow::anyhow!("no settings folder"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Items shown at `path` (indices from the top level down).
+    pub fn level(&self, path: &[usize]) -> &[Node] {
+        let mut items = &self.items[..];
+        for &i in path {
+            match items.get(i) {
+                Some(n) => items = n.action.children(),
+                None => return &[],
+            }
+        }
+        items
+    }
+
+    pub fn level_mut(&mut self, path: &[usize]) -> Option<&mut Vec<Node>> {
+        let mut items = &mut self.items;
+        for &i in path {
+            match items.get_mut(i).map(|n| &mut n.action) {
+                Some(Action::Menu { items: next }) => items = next,
+                _ => return None,
+            }
+        }
+        Some(items)
+    }
+
+    pub fn node(&self, path: &[usize]) -> Option<&Node> {
+        let (last, parent) = path.split_last()?;
+        self.level(parent).get(*last)
+    }
+
+    pub fn node_mut(&mut self, path: &[usize]) -> Option<&mut Node> {
+        let (last, parent) = path.split_last()?;
+        self.level_mut(parent)?.get_mut(*last)
+    }
+
+    pub fn default_for(lang: Lang) -> Self {
+        let l = |en: &str, th: &str| lang.pick_owned(en, th);
+        let open = |target: &str| Action::Open { target: target.into(), args: String::new() };
+        let keys = |k: &str| Action::Keys { keys: k.into() };
+        let text = |t: &str| Action::Text { text: t.into() };
+        let node = |label: String, icon: &str, action: Action| Node { label, icon: icon.into(), action };
+        let menu = |label: String, icon: &str, items: Vec<Node>| node(label, icon, Action::Menu { items });
+
+        let items = vec![
+            menu(l("Apps", "แอป"), "apps", vec![
+                node(l("Explorer", "Explorer"), "folder", open("explorer.exe")),
+                node(l("Terminal", "Terminal"), "terminal", open("wt.exe")),
+                node(l("Browser", "เบราว์เซอร์"), "globe", open("https://www.google.com")),
+                node(l("Notepad", "Notepad"), "note", open("notepad.exe")),
+                node(l("Calculator", "เครื่องคิดเลข"), "calculator", open("calc.exe")),
+                node(l("Task Manager", "Task Manager"), "pulse", open("taskmgr.exe")),
+                node(l("Settings", "การตั้งค่า"), "settings", open("ms-settings:")),
+            ]),
+            menu(l("Windows", "หน้าต่าง"), "window", vec![
+                node(l("Task view", "มุมมองงาน"), "taskview", keys("Win+Tab")),
+                node(l("Snap left", "ชิดซ้าย"), "dock-left", keys("Win+Left")),
+                node(l("Maximize", "ขยายเต็ม"), "maximize", keys("Win+Up")),
+                node(l("Snap right", "ชิดขวา"), "dock-right", keys("Win+Right")),
+                node(l("Minimize", "ย่อ"), "minimize", keys("Win+Down")),
+                node(l("Desktop", "เดสก์ท็อป"), "desktop", keys("Win+D")),
+                node(l("Close", "ปิด"), "close", keys("Alt+F4")),
+            ]),
+            menu(l("Media", "สื่อ"), "music", vec![
+                node(l("Play / Pause", "เล่น / หยุด"), "play", keys("MediaPlayPause")),
+                node(l("Next", "ถัดไป"), "next", keys("MediaNext")),
+                node(l("Volume up", "เพิ่มเสียง"), "volume", keys("VolumeUp")),
+                node(l("Mute", "ปิดเสียง"), "mute", keys("VolumeMute")),
+                node(l("Volume down", "ลดเสียง"), "volume-low", keys("VolumeDown")),
+                node(l("Previous", "ก่อนหน้า"), "previous", keys("MediaPrev")),
+            ]),
+            menu(l("Actions", "คำสั่ง"), "bolt", vec![
+                node(l("Screenshot", "จับภาพ"), "screenshot", keys("Win+Shift+S")),
+                menu(l("Edit", "แก้ไข"), "edit", vec![
+                    node(l("Copy", "คัดลอก"), "copy", keys("Ctrl+C")),
+                    node(l("Cut", "ตัด"), "cut", keys("Ctrl+X")),
+                    node(l("Paste", "วาง"), "paste", keys("Ctrl+V")),
+                    node(l("Undo", "เลิกทำ"), "undo", keys("Ctrl+Z")),
+                    node(l("Redo", "ทำซ้ำ"), "redo", keys("Ctrl+Y")),
+                    node(l("Select all", "เลือกทั้งหมด"), "select-all", keys("Ctrl+A")),
+                ]),
+                node(l("Search", "ค้นหา"), "search", keys("Win+S")),
+                node(l("Emoji", "อีโมจิ"), "emoji", keys("Win+.")),
+                node(l("Run", "Run"), "run", keys("Win+R")),
+                node(l("Lock", "ล็อก"), "lock", Action::Lock),
+            ]),
+            menu(l("Clipboard", "คลิปบอร์ด"), "clipboard", vec![
+                node(l("History", "ประวัติ"), "recent", keys("Win+V")),
+                node(l("Thanks", "ขอบคุณ"), "chat", text(lang.pick("Thank you!", "ขอบคุณครับ/ค่ะ"))),
+                node(l("Regards", "ลงท้าย"), "mail", text(lang.pick("Best regards,\n", "ขอแสดงความนับถือ\n"))),
+                menu(l("Symbols", "สัญลักษณ์"), "star", vec![
+                    node("✓".into(), "", text("✓")),
+                    node("→".into(), "", text("→")),
+                    node("•".into(), "", text("•")),
+                    node("—".into(), "", text("—")),
+                    node("°".into(), "", text("°")),
+                    node("฿".into(), "", text("฿")),
+                ]),
+            ]),
+            menu(l("Files", "ไฟล์"), "folder", vec![
+                node(l("Desktop", "เดสก์ท็อป"), "desktop", open("shell:Desktop")),
+                node(l("Downloads", "ดาวน์โหลด"), "download", open("shell:Downloads")),
+                node(l("Documents", "เอกสาร"), "document", open("shell:Personal")),
+                node(l("Pictures", "รูปภาพ"), "picture", open("shell:My Pictures")),
+                node(l("Recent", "ล่าสุด"), "recent", open("shell:Recent")),
+                node(l("This PC", "This PC"), "pc", open("shell:MyComputerFolder")),
+            ]),
+        ];
+        Self { format: 1, items }
+    }
+}
+
+// ------------------------------------------------------------------- keys --
+
+const NAMED_KEYS: &[(&str, u16)] = &[
+    ("Enter", 0x0D), ("Esc", 0x1B), ("Tab", 0x09), ("Space", 0x20), ("Backspace", 0x08),
+    ("Delete", 0x2E), ("Insert", 0x2D), ("Home", 0x24), ("End", 0x23), ("PageUp", 0x21),
+    ("PageDown", 0x22), ("Left", 0x25), ("Up", 0x26), ("Right", 0x27), ("Down", 0x28),
+    ("PrintScreen", 0x2C), ("CapsLock", 0x14), ("Menu", 0x5D),
+    ("VolumeMute", 0xAD), ("VolumeDown", 0xAE), ("VolumeUp", 0xAF), ("MediaNext", 0xB0),
+    ("MediaPrev", 0xB1), ("MediaStop", 0xB2), ("MediaPlayPause", 0xB3),
+    ("BrowserBack", 0xA6), ("BrowserForward", 0xA7), ("BrowserRefresh", 0xA8),
+    (";", 0xBA), ("=", 0xBB), (",", 0xBC), ("-", 0xBD), (".", 0xBE), ("/", 0xBF),
+    ("`", 0xC0), ("[", 0xDB), ("\\", 0xDC), ("]", 0xDD), ("'", 0xDE),
+];
+
+const MODIFIER_KEYS: &[(&str, u16)] = &[("Ctrl", 0x11), ("Shift", 0x10), ("Alt", 0x12), ("Win", 0x5B)];
+
+const ALIASES: &[(&str, &str)] = &[
+    ("control", "Ctrl"), ("windows", "Win"), ("meta", "Win"), ("escape", "Esc"), ("return", "Enter"),
+    ("del", "Delete"), ("ins", "Insert"), ("pgup", "PageUp"), ("pgdn", "PageDown"),
+    ("mute", "VolumeMute"), ("playpause", "MediaPlayPause"), ("next", "MediaNext"),
+    ("prev", "MediaPrev"), ("previous", "MediaPrev"), ("prtsc", "PrintScreen"),
+];
+
+/// Virtual-key code of one key name (case-insensitive).
+fn key_code(name: &str) -> Option<u16> {
+    let name = ALIASES.iter().find(|a| a.0.eq_ignore_ascii_case(name)).map_or(name, |a| a.1);
+    let upper = name.to_ascii_uppercase();
+    if upper.len() == 1 && upper.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(upper.as_bytes()[0] as u16);
+    }
+    if let Some(n) = upper.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
+        return (1..=24).contains(&n).then_some(0x6F + n);
+    }
+    MODIFIER_KEYS.iter().chain(NAMED_KEYS).find(|k| k.0.eq_ignore_ascii_case(name)).map(|k| k.1)
+}
+
+fn key_display(vk: u16) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => MODIFIER_KEYS.iter().chain(NAMED_KEYS).find(|k| k.1 == vk).map_or(format!("0x{vk:02X}"), |k| k.0.to_string()),
+    }
+}
+
+/// Parses `Ctrl+Shift+S` into virtual-key codes, modifiers first.
+pub fn parse_keys(s: &str) -> Result<Vec<u16>, String> {
+    let mut mods = Vec::new();
+    let mut keys = Vec::new();
+    // "+" on its own is the key "=" with Shift on US layouts; allow "Ctrl++".
+    let s = s.trim().replace("++", "+=");
+    for part in s.split('+').map(str::trim) {
+        if part.is_empty() {
+            return Err("empty key name".into());
+        }
+        let vk = key_code(part).ok_or_else(|| format!("unknown key “{part}”"))?;
+        if MODIFIER_KEYS.iter().any(|m| m.1 == vk) {
+            if !mods.contains(&vk) {
+                mods.push(vk);
+            }
+        } else {
+            keys.push(vk);
+        }
+    }
+    if keys.is_empty() && mods.is_empty() {
+        return Err("no keys".into());
+    }
+    mods.sort_by_key(|vk| MODIFIER_KEYS.iter().position(|m| m.1 == *vk));
+    mods.extend(keys);
+    Ok(mods)
+}
+
+pub fn keys_label(vks: &[u16]) -> String {
+    vks.iter().map(|&vk| key_display(vk)).collect::<Vec<_>>().join(" + ")
+}
+
+// ------------------------------------------------------------------ icons --
+
+/// Glyphs from Windows' Segoe Fluent Icons / Segoe MDL2 Assets font.
+pub const ICONS: &[(&str, char)] = &[
+    ("apps", '\u{E71D}'), ("folder", '\u{E8B7}'), ("document", '\u{E8A5}'), ("download", '\u{E896}'),
+    ("desktop", '\u{E7F4}'), ("picture", '\u{E8B9}'), ("recent", '\u{E81C}'), ("pc", '\u{E977}'),
+    ("window", '\u{E737}'), ("taskview", '\u{E7C4}'), ("dock-left", '\u{E90C}'), ("dock-right", '\u{E90D}'),
+    ("maximize", '\u{E922}'), ("minimize", '\u{E921}'), ("close", '\u{E8BB}'), ("music", '\u{E8D6}'),
+    ("play", '\u{E768}'), ("next", '\u{E893}'), ("previous", '\u{E892}'), ("volume", '\u{E767}'),
+    ("volume-low", '\u{E993}'), ("mute", '\u{E74F}'), ("bolt", '\u{E945}'), ("screenshot", '\u{E722}'),
+    ("edit", '\u{E70F}'), ("copy", '\u{E8C8}'), ("cut", '\u{E8C6}'), ("paste", '\u{E77F}'),
+    ("undo", '\u{E7A7}'), ("redo", '\u{E7A6}'), ("select-all", '\u{E8B3}'), ("search", '\u{E721}'),
+    ("emoji", '\u{E76E}'), ("run", '\u{E7B5}'), ("lock", '\u{E72E}'), ("clipboard", '\u{F0E3}'),
+    ("chat", '\u{E8BD}'), ("mail", '\u{E715}'), ("star", '\u{E734}'), ("terminal", '\u{E756}'),
+    ("globe", '\u{E774}'), ("note", '\u{E70B}'), ("calculator", '\u{E8EF}'), ("pulse", '\u{E9D9}'),
+    ("settings", '\u{E713}'), ("keyboard", '\u{E765}'), ("link", '\u{E71B}'), ("code", '\u{E943}'),
+    ("home", '\u{E80F}'), ("camera", '\u{E714}'), ("power", '\u{E7E8}'), ("heart", '\u{EB51}'),
+];
+
+pub const ICON_BACK: char = '\u{E72B}';
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+pub fn icon_glyph(name: &str) -> Option<char> {
+    ICONS.iter().find(|i| i.0 == name).map(|i| i.1)
+}
+
+// ------------------------------------------------------------------ theme --
+
+/// Orbital's palette: charcoal wedges, a darker hub and a warm cream accent.
+pub mod colors {
+    use egui::Color32;
+    pub const SEGMENT: Color32 = Color32::from_rgb(0x25, 0x23, 0x21);
+    pub const SEGMENT_PREVIEW: Color32 = Color32::from_rgb(0x1E, 0x1C, 0x1A);
+    pub const HUB: Color32 = Color32::from_rgb(0x17, 0x16, 0x14);
+    pub const ACCENT: Color32 = Color32::from_rgb(0xEA, 0xD3, 0xA7);
+    pub const ON_ACCENT: Color32 = Color32::from_rgb(0x1C, 0x1A, 0x17);
+    pub const TEXT: Color32 = Color32::from_rgb(0xF1, 0xEE, 0xE6);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x99, 0x93, 0x8A);
+    pub const BORDER: Color32 = Color32::from_rgb(0x49, 0x44, 0x3D);
+    pub const BACKDROP: Color32 = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+}
+
+// --------------------------------------------------------------- geometry --
+
+/// Ring sizes in points at scale 1.
+#[derive(Debug, Clone, Copy)]
+pub struct Geometry {
+    pub hub: f32,
+    pub inner: (f32, f32),
+    pub outer: (f32, f32),
+    /// Straight gap between neighbouring wedges.
+    pub gap: f32,
+    pub corner: f32,
+    /// Angle one outer-ring item takes at most.
+    pub child_span: f32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self { hub: 50.0, inner: (56.0, 150.0), outer: (156.0, 232.0), gap: 5.0, corner: 9.0, child_span: 34f32.to_radians() }
+    }
+}
+
+impl Geometry {
+    pub fn extent(&self) -> f32 {
+        self.outer.1
+    }
+
+    /// Centre angle of item `i` of `n`, the first at 12 o'clock, clockwise.
+    pub fn angle(&self, i: usize, n: usize) -> f32 {
+        -PI / 2.0 + TAU * i as f32 / n.max(1) as f32
+    }
+
+    pub fn span(&self, n: usize) -> f32 {
+        TAU / n.max(1) as f32
+    }
+
+    /// First edge angle and per-item span of the outer ring for children of
+    /// item `parent` of `n`.
+    pub fn outer_layout(&self, parent: usize, n: usize, children: usize) -> (f32, f32) {
+        let each = self.child_span.min(TAU / children.max(1) as f32);
+        (self.angle(parent, n) - each * children as f32 / 2.0, each)
+    }
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    a.rem_euclid(TAU)
+}
+
+/// Which part of the menu a point or key press refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Hub,
+    Inner(usize),
+    Outer(usize, usize),
+}
+
+/// Maps a position relative to the centre (in points, unscaled) to a target.
+/// Direction decides the wedge, as in a pie menu, so a flick past the ring
+/// still selects; `prev` keeps the outer ring stable while moving onto it.
+pub fn hit_test(g: &Geometry, items: &[Node], v: Vec2, prev: Option<Target>) -> Option<Target> {
+    let n = items.len();
+    let d = v.length();
+    if d < g.inner.0 - g.gap / 2.0 {
+        return Some(Target::Hub);
+    }
+    if n == 0 {
+        return None;
+    }
+    let a = v.y.atan2(v.x);
+    let step = g.span(n);
+    let i = (wrap_angle(a + PI / 2.0 + step / 2.0) / step) as usize % n;
+    if d > g.inner.1 + g.gap / 2.0 {
+        let sticky = match prev {
+            Some(Target::Inner(p) | Target::Outer(p, _)) => Some(p),
+            _ => None,
+        };
+        for p in sticky.into_iter().chain([i]) {
+            let children = items.get(p).map_or(0, |n| n.action.children().len());
+            if children == 0 {
+                continue;
+            }
+            let (start, each) = g.outer_layout(p, n, children);
+            let j = (wrap_angle(a - start) / each) as usize;
+            if j < children {
+                return Some(Target::Outer(p, j));
+            }
+        }
+    }
+    Some(Target::Inner(i))
+}
+
+/// Outline of a rounded donut sector, as two chains from the middle of one
+/// side to the middle of the other: along the outer arc and along the inner
+/// arc. Both have the same length so the fill can be stitched as a strip.
+fn sector_chains(c: Pos2, a0: f32, a1: f32, r_in: f32, r_out: f32, gap: f32, corner: f32) -> (Vec<Pos2>, Vec<Pos2>) {
+    let g = gap / 2.0;
+    let rc = corner.min((r_out - r_in) / 2.0 - 0.5).max(0.0);
+    // Side lines run parallel to the edge ray, offset by half the gap, so
+    // every gap has the same width from hub to rim.
+    let side = |a: f32, sign: f32, rho: f32| {
+        let t = (rho * rho - g * g).max(0.0).sqrt();
+        c + Vec2::angled(a) * t + Vec2::angled(a + sign * PI / 2.0) * g
+    };
+    let arc_angle = |a: f32, sign: f32, rho: f32| a + sign * (g / rho).min(1.0).asin();
+    let span_deg = (a1 - a0).to_degrees();
+    let arc_n = ((span_deg / 3.0) as usize).max(6);
+    const K: usize = 6;
+
+    let chain = |rho: f32, toward: f32| {
+        let rc = rc.min(rho * ((a1 - a0) / 2.0 - (g / rho).min(1.0).asin()).max(0.0));
+        let (c0, c1) = (side(a0, 1.0, rho), side(a1, -1.0, rho));
+        let (m0, m1) = (side(a0, 1.0, (r_in + r_out) / 2.0), side(a1, -1.0, (r_in + r_out) / 2.0));
+        let (th0, th1) = (arc_angle(a0, 1.0, rho) + rc / rho, arc_angle(a1, -1.0, rho) - rc / rho);
+        let arc = |t: f32| c + Vec2::angled(th0 + (th1 - th0) * t) * rho;
+        // Points on each side a corner-radius away from the corner, toward
+        // the middle of the side.
+        let p0 = c0 + (m0 - c0).normalized() * rc * toward.abs();
+        let p1 = c1 + (m1 - c1).normalized() * rc * toward.abs();
+        let bez = |a: Pos2, ctrl: Pos2, b: Pos2, t: f32| {
+            let u = 1.0 - t;
+            pos2(
+                u * u * a.x + 2.0 * u * t * ctrl.x + t * t * b.x,
+                u * u * a.y + 2.0 * u * t * ctrl.y + t * t * b.y,
+            )
+        };
+        let mut pts = Vec::with_capacity(4 * K + arc_n + 1);
+        for k in 0..K {
+            pts.push(m0 + (p0 - m0) * (k as f32 / K as f32));
+        }
+        for k in 0..K {
+            pts.push(bez(p0, c0, arc(0.0), k as f32 / K as f32));
+        }
+        for k in 0..=arc_n {
+            pts.push(arc(k as f32 / arc_n as f32));
+        }
+        for k in 1..=K {
+            pts.push(bez(arc(1.0), c1, p1, k as f32 / K as f32));
+        }
+        for k in 1..=K {
+            pts.push(p1 + (m1 - p1) * (k as f32 / K as f32));
+        }
+        pts
+    };
+    (chain(r_out, 1.0), chain(r_in, 1.0))
+}
+
+/// Filled rounded donut sector with an anti-aliased outline. A span of a
+/// full turn draws a plain ring.
+pub fn sector(painter: &Painter, c: Pos2, a0: f32, a1: f32, radii: (f32, f32), gap: f32, corner: f32, fill: Color32, stroke: Stroke) {
+    let (r_in, r_out) = radii;
+    let (outer, inner) = if a1 - a0 >= TAU - 1e-3 {
+        let n = 96;
+        let ring = |r: f32| (0..=n).map(|k| c + Vec2::angled(TAU * k as f32 / n as f32) * r).collect::<Vec<_>>();
+        (ring(r_out), ring(r_in))
+    } else {
+        sector_chains(c, a0, a1, r_in, r_out, gap, corner)
+    };
+    let mut mesh = Mesh::default();
+    for (o, i) in outer.iter().zip(&inner) {
+        mesh.colored_vertex(*o, fill);
+        mesh.colored_vertex(*i, fill);
+    }
+    for k in 0..outer.len() as u32 - 1 {
+        let b = k * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+    // The outline also anti-aliases the mesh edge; use the fill colour when
+    // there is no visible border.
+    let line = if stroke.width > 0.0 { stroke } else { Stroke::new(1.0, fill) };
+    let mut outline = outer;
+    outline.extend(inner.into_iter().rev());
+    painter.add(PathShape::closed_line(outline, PathStroke::from(line)));
+}
+
+/// Soft dark halo that keeps the menu readable on any wallpaper.
+fn halo(painter: &Painter, c: Pos2, r0: f32, r1: f32, alpha: f32) {
+    let n = 96;
+    let mut mesh = Mesh::default();
+    let inner = Color32::from_black_alpha((110.0 * alpha) as u8);
+    for k in 0..=n {
+        let dir = Vec2::angled(TAU * k as f32 / n as f32);
+        mesh.colored_vertex(c + dir * r0, inner);
+        mesh.colored_vertex(c + dir * r1, Color32::TRANSPARENT);
+    }
+    mesh.colored_vertex(c, inner);
+    let center = (2 * (n + 1)) as u32;
+    for k in 0..n as u32 {
+        let b = k * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+        mesh.add_triangle(center, b, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+fn fit_text(painter: &Painter, text: &str, font: FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = TextWrapping { max_width: max_width.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    job.halign = egui::Align::Center;
+    painter.layout_job(job)
+}
+
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+// ------------------------------------------------------------- navigation --
+
+/// Where the user is in the menu and what is highlighted.
+#[derive(Debug, Clone, Default)]
+pub struct Nav {
+    /// Submenu indices from the top level; empty at the top.
+    pub path: Vec<usize>,
+    pub highlight: Option<Target>,
+    /// Time the level last changed and whether it went deeper.
+    pub level_changed: Option<(f64, bool)>,
+}
+
+/// What activating a target did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Run(Node),
+    Entered,
+    Back,
+    Close,
+    Nothing,
+}
+
+impl Nav {
+    pub fn activate(&mut self, menu: &MenuConfig, target: Option<Target>, now: f64) -> Outcome {
+        let items = menu.level(&self.path);
+        let (node, enter): (Option<&Node>, Vec<usize>) = match target {
+            None => return Outcome::Nothing,
+            Some(Target::Hub) => return self.back(now),
+            Some(Target::Inner(i)) => (items.get(i), vec![i]),
+            Some(Target::Outer(p, j)) => (items.get(p).and_then(|n| n.action.children().get(j)), vec![p, j]),
+        };
+        let Some(node) = node else { return Outcome::Nothing };
+        if node.action.is_menu() {
+            self.path.extend(enter);
+            self.highlight = None;
+            self.level_changed = Some((now, true));
+            Outcome::Entered
+        } else {
+            Outcome::Run(node.clone())
+        }
+    }
+
+    pub fn back(&mut self, now: f64) -> Outcome {
+        let Some(left) = self.path.pop() else { return Outcome::Close };
+        self.highlight = Some(Target::Inner(left));
+        self.level_changed = Some((now, false));
+        Outcome::Back
+    }
+
+    /// Moves the highlight one item clockwise (`step` = 1) or back (-1),
+    /// within the outer ring when that is where the highlight is.
+    pub fn step(&mut self, menu: &MenuConfig, step: i32) {
+        let items = menu.level(&self.path);
+        let n = items.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let wrap = |i: i32, n: i32| i.rem_euclid(n) as usize;
+        self.highlight = Some(match self.highlight {
+            Some(Target::Outer(p, j)) => {
+                let m = items.get(p).map_or(1, |n| n.action.children().len().max(1)) as i32;
+                Target::Outer(p, wrap(j as i32 + step, m))
+            }
+            Some(Target::Inner(i)) => Target::Inner(wrap(i as i32 + step, n)),
+            _ => Target::Inner(if step > 0 { 0 } else { (n - 1) as usize }),
+        });
+    }
+}
+
+// --------------------------------------------------------------- painting --
+
+/// Everything `paint` needs besides the painter.
+pub struct View<'a> {
+    pub menu: &'a MenuConfig,
+    pub nav: &'a Nav,
+    pub center: Pos2,
+    pub scale: f32,
+    /// 0 → invisible, 1 → fully open; drives the open/close animation.
+    pub open: f32,
+    pub time: f64,
+    pub animate: bool,
+    pub lang: Lang,
+    /// Item shown as selected for editing, drawn with an accent outline.
+    pub selected: Option<Target>,
+    pub id: Id,
+}
+
+pub fn paint(ctx: &egui::Context, painter: &Painter, view: &View) {
+    let g = Geometry::default();
+    let items = view.menu.level(&view.nav.path);
+    let n = items.len();
+    let open = ease_out(view.open);
+    let fade = |c: Color32| c.gamma_multiply(view.open.clamp(0.0, 1.0));
+
+    // Level change: the new ring grows out of (or settles into) place.
+    let mut level_t = 1.0;
+    let mut level_from = 1.0;
+    if let Some((at, deeper)) = view.nav.level_changed {
+        level_t = if view.animate { ease_out(((view.time - at) / 0.2) as f32) } else { 1.0 };
+        level_from = if deeper { 0.86 } else { 1.1 };
+        if level_t < 1.0 {
+            ctx.request_repaint();
+        }
+    }
+    let s = view.scale * (0.88 + 0.12 * open);
+    let ring_s = s * (level_from + (1.0 - level_from) * level_t);
+    let ring_fade = |c: Color32| fade(c).gamma_multiply(0.25 + 0.75 * level_t);
+    let c = view.center;
+    let anim = |key: &str, i: usize, on: bool, secs: f32| {
+        let id = view.id.with((key, view.nav.path.len(), i));
+        if view.animate { ctx.animate_bool_with_time(id, on, secs) } else if on { 1.0 } else { 0.0 }
+    };
+
+    let preview_parent = match view.nav.highlight {
+        Some(Target::Inner(p) | Target::Outer(p, _)) if items.get(p).is_some_and(|n| n.action.is_menu()) => Some(p),
+        _ => None,
+    };
+    let outer_t = anim("outer", preview_parent.unwrap_or(usize::MAX), preview_parent.is_some(), 0.2);
+    let extent = if preview_parent.is_some() { g.outer.1 } else { g.inner.1 };
+    halo(painter, c, g.hub * s, (extent + 40.0) * s, view.open.clamp(0.0, 1.0));
+
+    // Outer ring: children of the highlighted submenu, expanding outward.
+    if let Some(p) = preview_parent {
+        let children = items[p].action.children();
+        let (start, each) = g.outer_layout(p, n, children.len());
+        let grow = ease_out(outer_t);
+        let r_out = g.outer.0 + (g.outer.1 - g.outer.0) * grow;
+        for (j, child) in children.iter().enumerate() {
+            let a0 = start + each * j as f32;
+            let on = view.nav.highlight == Some(Target::Outer(p, j));
+            let h = anim("child", p * 100 + j, on, 0.12);
+            let fill = ring_fade(blend(colors::SEGMENT, colors::ACCENT, h)).gamma_multiply(grow);
+            let stroke = Stroke::new(1.0, ring_fade(blend(colors::BORDER, colors::ACCENT, h)).gamma_multiply(grow));
+            let radii = (g.outer.0 * ring_s, r_out * ring_s);
+            sector(painter, c, a0, a0 + each, radii, g.gap * s, g.corner * s, fill, stroke);
+            if view.selected == Some(Target::Outer(p, j)) {
+                sector(painter, c, a0, a0 + each, radii, g.gap * s, g.corner * s, Color32::TRANSPARENT, Stroke::new(2.0, colors::ACCENT));
+            }
+            let mid = (g.outer.0 + r_out) / 2.0 * ring_s;
+            let chord = 2.0 * mid * (each / 2.0).sin() - 12.0 * s;
+            let fg = ring_fade(blend(colors::TEXT, colors::ON_ACCENT, h)).gamma_multiply(grow);
+            item_content(painter, c + Vec2::angled(a0 + each / 2.0) * mid, child, s * 0.86, chord, fg, child.action.is_menu());
+        }
+    }
+
+    // Inner ring: the current level.
+    let step = g.span(n);
+    for (i, item) in items.iter().enumerate() {
+        let a = g.angle(i, n);
+        let a0 = a - step / 2.0;
+        let on = matches!(view.nav.highlight, Some(Target::Inner(x)) if x == i);
+        let parent_of_outer = matches!(view.nav.highlight, Some(Target::Outer(x, _)) if x == i);
+        let h = anim("item", i, on, 0.15);
+        let base = if parent_of_outer { blend(colors::SEGMENT, colors::ACCENT, 0.22) } else { colors::SEGMENT };
+        let fill = ring_fade(blend(base, colors::ACCENT, h));
+        let border = if parent_of_outer { blend(colors::BORDER, colors::ACCENT, 0.6) } else { colors::BORDER };
+        let stroke = Stroke::new(1.0, ring_fade(blend(border, colors::ACCENT, h)));
+        let radii = (g.inner.0 * ring_s, g.inner.1 * ring_s);
+        sector(painter, c, a0, a0 + step, radii, g.gap * s, g.corner * s, fill, stroke);
+        if view.selected == Some(Target::Inner(i)) {
+            sector(painter, c, a0, a0 + step, radii, g.gap * s, g.corner * s, Color32::TRANSPARENT, Stroke::new(2.0, colors::ACCENT));
+        }
+        let mid = (g.inner.0 + g.inner.1) / 2.0 * ring_s;
+        let chord = if n == 1 { 120.0 * s } else { 2.0 * mid * (step / 2.0).sin() - 14.0 * s };
+        let fg = ring_fade(blend(colors::TEXT, colors::ON_ACCENT, h));
+        let pos = if n == 1 { c + vec2(0.0, -mid) } else { c + Vec2::angled(a) * mid };
+        item_content(painter, pos, item, s, chord.min(100.0 * s), fg, item.action.is_menu());
+    }
+
+    hub(painter, view, items, s, fade);
+}
+
+/// Icon over a label, centred on `pos`. Submenus get a small dot under the
+/// label as Orbital marks expandable wedges.
+fn item_content(painter: &Painter, pos: Pos2, node: &Node, s: f32, max_width: f32, color: Color32, submenu: bool) {
+    let label = fit_text(painter, &node.label, FontId::proportional(12.5 * s), color, max_width);
+    match icon_glyph(&node.icon) {
+        Some(glyph) => {
+            painter.text(pos - vec2(0.0, 9.0 * s), Align2::CENTER_CENTER, glyph, icon_font(19.0 * s), color);
+            painter.galley(pos + vec2(-label.size().x / 2.0, 6.0 * s), label, color);
+        }
+        None => {
+            // No icon: the label alone, larger (fits symbols and short words).
+            let big = fit_text(painter, &node.label, FontId::proportional(17.0 * s), color, max_width);
+            painter.galley(pos - big.size() / 2.0, big, color);
+        }
+    }
+    if submenu {
+        painter.circle_filled(pos + vec2(0.0, 26.0 * s), 1.8 * s, color.gamma_multiply(0.7));
+    }
+}
+
+fn hub(painter: &Painter, view: &View, items: &[Node], s: f32, fade: impl Fn(Color32) -> Color32) {
+    let g = Geometry::default();
+    let c = view.center;
+    let at_top = view.nav.path.is_empty();
+    let on_hub = view.nav.highlight == Some(Target::Hub);
+    painter.circle(c, g.hub * s, fade(if on_hub { blend(colors::HUB, colors::SEGMENT, 0.8) } else { colors::HUB }), Stroke::new(1.0, fade(colors::BORDER)));
+    let width = (g.hub * 2.0 - 18.0) * s;
+
+    let highlighted = match view.nav.highlight {
+        Some(Target::Inner(i)) => items.get(i),
+        Some(Target::Outer(p, j)) => items.get(p).and_then(|n| n.action.children().get(j)),
+        _ => None,
+    };
+    if let Some(node) = highlighted {
+        let title = fit_text(painter, &node.label, crate::theme::semibold(13.0 * s), fade(colors::TEXT), width);
+        let detail = fit_text(painter, &node.action.detail(view.lang), FontId::proportional(10.5 * s), fade(colors::TEXT_SECONDARY), width);
+        let h = title.size().y + detail.size().y;
+        painter.galley(c + vec2(-title.size().x / 2.0, -h / 2.0), title, colors::TEXT);
+        painter.galley(c + vec2(-detail.size().x / 2.0, -h / 2.0 + h - detail.size().y), detail, colors::TEXT_SECONDARY);
+        return;
+    }
+    if at_top {
+        // The knob itself: a ring with a pointer notch, in the accent.
+        let ring = fade(colors::ACCENT);
+        painter.circle_stroke(c, 15.0 * s, Stroke::new(2.0 * s, ring));
+        painter.line_segment([c + vec2(0.0, -7.0 * s), c + vec2(0.0, -12.0 * s)], Stroke::new(2.0 * s, ring));
+        let caption = if on_hub { view.lang.pick("Close", "ปิด") } else { "KB1K" };
+        let label = fit_text(painter, caption, FontId::proportional(10.5 * s), fade(colors::TEXT_SECONDARY), width);
+        painter.galley(c + vec2(-label.size().x / 2.0, 22.0 * s), label, colors::TEXT_SECONDARY);
+    } else {
+        let parent = view.menu.node(&view.nav.path).map_or("", |n| n.label.as_str());
+        let color = fade(if on_hub { colors::ACCENT } else { colors::TEXT });
+        painter.text(c - vec2(0.0, 9.0 * s), Align2::CENTER_CENTER, ICON_BACK, icon_font(16.0 * s), color);
+        let label = fit_text(painter, parent, FontId::proportional(11.5 * s), fade(colors::TEXT_SECONDARY), width);
+        painter.galley(c + vec2(-label.size().x / 2.0, 6.0 * s), label, colors::TEXT_SECONDARY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_shortcuts() {
+        assert_eq!(parse_keys("ctrl+shift+s").unwrap(), vec![0x11, 0x10, 0x53]);
+        assert_eq!(parse_keys("Shift + Win + S").unwrap(), vec![0x10, 0x5B, 0x53]);
+        assert_eq!(keys_label(&parse_keys("win+left").unwrap()), "Win + Left");
+        assert_eq!(parse_keys("F20").unwrap(), vec![0x83]);
+        assert_eq!(parse_keys("PlayPause").unwrap(), vec![0xB3]);
+        assert_eq!(parse_keys("Win+.").unwrap(), vec![0x5B, 0xBE]);
+        assert!(parse_keys("Ctrl+Nope").is_err());
+        assert!(parse_keys("").is_err());
+    }
+
+    #[test]
+    fn default_menu_round_trips_and_parses() {
+        let cfg = MenuConfig::default_for(Lang::En);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<MenuConfig>(&json).unwrap(), cfg);
+        fn check(items: &[Node]) {
+            assert!(items.len() <= MAX_ITEMS);
+            for n in items {
+                if let Action::Keys { keys } = &n.action {
+                    parse_keys(keys).unwrap();
+                }
+                assert!(n.icon.is_empty() || icon_glyph(&n.icon).is_some(), "icon {}", n.icon);
+                check(n.action.children());
+            }
+        }
+        check(&cfg.items);
+    }
+
+    #[test]
+    fn direction_picks_the_wedge() {
+        let g = Geometry::default();
+        let cfg = MenuConfig::default_for(Lang::En);
+        let items = &cfg.items;
+        assert_eq!(hit_test(&g, items, vec2(0.0, -100.0), None), Some(Target::Inner(0)));
+        assert_eq!(hit_test(&g, items, vec2(100.0, -50.0), None), Some(Target::Inner(1)));
+        assert_eq!(hit_test(&g, items, vec2(5.0, 5.0), None), Some(Target::Hub));
+        // Straight up past the inner ring lands in the first item's children.
+        assert!(matches!(hit_test(&g, items, vec2(0.0, -190.0), None), Some(Target::Outer(0, _))));
+    }
+
+    #[test]
+    fn navigation_enters_and_backs_out() {
+        let cfg = MenuConfig::default_for(Lang::En);
+        let mut nav = Nav::default();
+        assert_eq!(nav.activate(&cfg, Some(Target::Inner(3)), 0.0), Outcome::Entered);
+        assert_eq!(nav.path, vec![3]);
+        assert_eq!(nav.activate(&cfg, Some(Target::Inner(1)), 0.0), Outcome::Entered);
+        assert_eq!(cfg.level(&nav.path).len(), 6);
+        assert!(matches!(nav.activate(&cfg, Some(Target::Inner(0)), 0.0), Outcome::Run(_)));
+        assert_eq!(nav.back(0.0), Outcome::Back);
+        assert_eq!(nav.back(0.0), Outcome::Back);
+        assert_eq!(nav.back(0.0), Outcome::Close);
+        // Backing out highlights the submenu just left; stepping wraps.
+        assert_eq!(nav.highlight, Some(Target::Inner(3)));
+        nav.highlight = None;
+        nav.step(&cfg, -1);
+        assert_eq!(nav.highlight, Some(Target::Inner(5)));
+    }
+}

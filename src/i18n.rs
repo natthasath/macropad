@@ -12,6 +12,13 @@ impl Lang {
         }
     }
 
+    pub fn pick_owned(self, en: &str, th: &str) -> String {
+        match self {
+            Lang::En => en.to_string(),
+            Lang::Th => th.to_string(),
+        }
+    }
+
     /// Thai when Windows' UI language is Thai, English otherwise.
     pub fn system() -> Self {
         #[cfg(windows)]

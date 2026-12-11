@@ -14,6 +14,7 @@ A native Windows configurator for the **FiiO KB1K** macro pad that replaces the 
 - **Texts** (128 slots, Thai supported) and **passwords** (64 slots)
 - **Device** — rename, debounce time, firmware and serial info
 - **Import / export** profiles as JSON (passwords are never exported)
+- **Radial menu** — press the knob for a pie menu at the mouse pointer, nested to any depth (see below)
 - Hot-plug detection and an unsaved-changes warning on close
 
 ### ✅ Requirements
@@ -68,6 +69,26 @@ cargo run --example roundtrip                   # write-path check; restores eve
 cargo run --example backup -- save my.json      # dump device config
 cargo run --example backup -- restore my.json   # write it back (RAM only)
 ```
+
+### 🎯 Radial menu
+
+Pressing the knob opens a pie menu centred on the mouse pointer, styled after Orbital for macOS: a hub, a ring of wedges for the current level, and an outer ring that previews the children of the highlighted wedge. Submenus nest to any depth.
+
+1. Open **Radial menu** in the sidebar and press **Use for radial menu** — the knob press is set to send **F20** (pick F13–F24 if F20 is taken). Press **Save to device** to keep it.
+2. Press the knob anywhere in Windows.
+
+| To | Do |
+| --- | --- |
+| Highlight | Move the mouse in a direction, turn the knob (Volume up / down), or use the arrow keys |
+| Run or open a submenu | Click, press the knob again, or press Enter / Space |
+| Press–drag–release | Hold the knob, move to an item, release |
+| Go back | Click the centre, right-click, or press Backspace |
+| Close | Esc, click outside, or press the knob with nothing highlighted |
+
+Items can open an app, file, folder, website or `shell:` / `ms-settings:` link, send a keyboard shortcut (`Ctrl+Shift+S`, `MediaPlayPause`), type text (Thai works), or lock the PC. Edit them in the tab's live preview, or as JSON in `%APPDATA%\KB1K Configurator\data\radial-menu.json` (**Open file**, then **Reload**).
+
+> [!NOTE]
+> The menu only works while the app runs. With the radial menu on, closing the window keeps it in the tray; use the tray icon's **Quit** to exit. The menu window never takes focus, so shortcuts and text go to the app you were using.
 
 ### 📝 API Reference
 

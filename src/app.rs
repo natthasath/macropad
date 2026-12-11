@@ -6,9 +6,12 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec
 use crate::device::{self, Device, Snapshot};
 use crate::i18n::Lang;
 use crate::keymap::{self, ActionKind};
+use crate::overlay::Overlay;
 use crate::profile::Profile;
+use crate::radial::{self, MenuConfig, Nav, Target};
 use crate::theme;
 use crate::protocol::{self, Key, KeyFunction, LightStep};
+use crate::win;
 
 const LAYERS: usize = 5;
 const POLL: Duration = Duration::from_millis(1500);
@@ -16,6 +19,40 @@ const POLL: Duration = Duration::from_millis(1500);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Settings {
     lang: Lang,
+    #[serde(default)]
+    radial: RadialSettings,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct RadialSettings {
+    enabled: bool,
+    /// F13–F24: keys no keyboard has, so the knob owns it alone.
+    trigger: u8,
+}
+
+impl Default for RadialSettings {
+    fn default() -> Self {
+        Self { enabled: true, trigger: 20 }
+    }
+}
+
+impl RadialSettings {
+    fn vk(self) -> u16 {
+        0x6F + self.trigger as u16
+    }
+
+    fn hid(self) -> u8 {
+        0x68 + self.trigger - 13
+    }
+
+    /// The function a key needs to send the trigger.
+    fn function(self) -> KeyFunction {
+        KeyFunction { mode: keymap::mode::KEYBOARD, values: [0, self.hid(), 0, 0] }
+    }
+
+    fn is_trigger(self, f: &KeyFunction) -> bool {
+        matches!(f.mode, keymap::mode::KEYBOARD | keymap::mode::DEFAULT) && f.values == [0, self.hid(), 0, 0]
+    }
 }
 
 enum Conn {
@@ -30,6 +67,7 @@ enum Tab {
     Lighting,
     Texts,
     Device,
+    Radial,
 }
 
 pub struct App {
@@ -48,6 +86,17 @@ pub struct App {
     name_draft: String,
     confirm_close: bool,
     allow_close: bool,
+    radial: RadialSettings,
+    menu: MenuConfig,
+    menu_error: Option<String>,
+    overlay: Overlay,
+    events: Receiver<win::Event>,
+    /// Navigation and selection in the editor's preview.
+    preview: Nav,
+    preview_selected: Option<Target>,
+    confirm_reset: bool,
+    /// Quit was asked for (from the tray), so closing must not just hide.
+    quitting: bool,
 }
 
 /// Which shortcut field the next physical key press is recorded into.
@@ -60,12 +109,14 @@ enum CaptureTarget {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Listen for the knob first; installing fonts takes a moment.
+        let (tx, events) = mpsc::channel();
+        win::start(cc.egui_ctx.clone(), tx);
         theme::install(&cc.egui_ctx);
-        let lang = cc
-            .storage
-            .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
-            .map(|s| s.lang)
-            .unwrap_or_else(Lang::system);
+        let settings = cc.storage.and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY));
+        let lang = settings.as_ref().map(|s| s.lang).unwrap_or_else(Lang::system);
+        let radial = settings.map(|s| s.radial).unwrap_or_default();
+        let (menu, menu_error) = MenuConfig::load(lang);
         Self {
             lang,
             conn: Conn::Searching { next_try: Instant::now(), error: None },
@@ -81,6 +132,15 @@ impl App {
             name_draft: String::new(),
             confirm_close: false,
             allow_close: false,
+            radial,
+            menu,
+            menu_error,
+            overlay: Overlay::default(),
+            events,
+            preview: Nav::default(),
+            preview_selected: None,
+            confirm_reset: false,
+            quitting: false,
         }
     }
 
@@ -296,10 +356,17 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_connection(&ctx);
+        self.radial_frame(&ctx);
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.unsaved && !self.allow_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.radial.enabled && !self.quitting {
+                // Keep listening for the knob; the tray icon brings it back.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else if self.unsaved && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_close = true;
+            }
         }
 
         let p = theme::palette(ui);
@@ -316,7 +383,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.background))
             .show(ui, |ui| {
-                if self.state().is_none() {
+                if self.state().is_none() && self.tab != Tab::Radial {
                     self.waiting_screen(ui);
                     return;
                 }
@@ -331,6 +398,7 @@ impl eframe::App for App {
                             Tab::Lighting => self.lighting_tab(ui),
                             Tab::Texts => self.texts_tab(ui),
                             Tab::Device => self.device_tab(ui),
+                            Tab::Radial => self.radial_tab(ui),
                         }
                     });
                 });
@@ -342,7 +410,13 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, eframe::APP_KEY, &Settings { lang: self.lang });
+        eframe::set_value(storage, eframe::APP_KEY, &Settings { lang: self.lang, radial: self.radial });
+    }
+
+    /// The overlay window needs a see-through background; every panel of
+    /// the main window paints its own fill.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
     }
 }
 
@@ -370,8 +444,10 @@ impl App {
             (Tab::Lighting, "Lighting", "ไฟ"),
             (Tab::Texts, "Texts & passwords", "ข้อความและรหัสผ่าน"),
             (Tab::Device, "Device", "อุปกรณ์"),
+            (Tab::Radial, "Radial menu", "เมนูวงกลม"),
         ] {
-            if theme::nav_item(ui, self.tab == tab, self.lang.pick(en, th), ready).clicked() {
+            let enabled = ready || tab == Tab::Radial;
+            if theme::nav_item(ui, self.tab == tab, self.lang.pick(en, th), enabled).clicked() {
                 self.tab = tab;
                 self.capture = None;
             }
@@ -496,6 +572,7 @@ impl App {
                 }
                 if theme::ghost_button(ui, lang.pick("Cancel", "ยกเลิก")).clicked() {
                     self.confirm_close = false;
+                    self.quitting = false;
                 }
             });
         });
@@ -532,6 +609,12 @@ impl App {
 }
 
 // ---------------------------------------------------------------- layout --
+
+/// The push switch inside the knob.
+fn knob_press_id(keys: &[Key]) -> Option<u8> {
+    let knob = knob_bounds(keys)?;
+    keys.iter().find(|k| k.key_type == 0 && knob.contains_rect(key_rect(k))).map(|k| k.id)
+}
 
 fn knob_bounds(keys: &[Key]) -> Option<Rect> {
     keys.iter()
@@ -686,7 +769,18 @@ impl App {
         ui.add_space(12.0);
         let lang = self.lang;
         let layer = self.layer;
-        let clicked = theme::card(ui, |ui| self.pad_view(ui, |k| (keymap::describe(&k.functions[layer], lang), None)));
+        let radial = self.radial;
+        let clicked = theme::card(ui, |ui| {
+            self.pad_view(ui, |k| {
+                let f = &k.functions[layer];
+                let text = if radial.enabled && radial.is_trigger(f) {
+                    lang.pick("◎ Radial menu", "◎ เมนูวงกลม").to_string()
+                } else {
+                    keymap::describe(f, lang)
+                };
+                (text, None)
+            })
+        });
         if let Some(id) = clicked {
             self.selected = id;
             self.capture = None;
@@ -1293,4 +1387,496 @@ fn row_divider(ui: &mut egui::Ui) {
     let y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
     ui.add_space(8.0);
+}
+
+// ---------------------------------------------------------------- radial --
+
+const ACTION_KINDS: [(&str, &str); 5] = [
+    ("Submenu", "เมนูย่อย"),
+    ("Open app, file or link", "เปิดแอป ไฟล์ หรือลิงก์"),
+    ("Keyboard shortcut", "คีย์ลัด"),
+    ("Type text", "พิมพ์ข้อความ"),
+    ("Lock computer", "ล็อกเครื่อง"),
+];
+
+fn action_kind(a: &radial::Action) -> usize {
+    match a {
+        radial::Action::Menu { .. } => 0,
+        radial::Action::Open { .. } => 1,
+        radial::Action::Keys { .. } => 2,
+        radial::Action::Text { .. } => 3,
+        radial::Action::Lock => 4,
+    }
+}
+
+fn default_action(kind: usize) -> radial::Action {
+    match kind {
+        0 => radial::Action::Menu { items: Vec::new() },
+        1 => radial::Action::Open { target: String::new(), args: String::new() },
+        2 => radial::Action::Keys { keys: String::new() },
+        3 => radial::Action::Text { text: String::new() },
+        _ => radial::Action::Lock,
+    }
+}
+
+impl App {
+    /// Hook events, the overlay window and the tray, every frame.
+    fn radial_frame(&mut self, ctx: &egui::Context) {
+        let enabled = self.radial.enabled;
+        win::set_trigger(if enabled { self.radial.vk() } else { 0 });
+        win::set_tray(enabled, self.t("Open KB1K Configurator", "เปิด KB1K Configurator"), self.t("Quit", "ออก"));
+
+        let now = ctx.input(|i| i.time);
+        let mut run = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                win::Event::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                win::Event::Quit => {
+                    self.quitting = true;
+                    if self.unsaved {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.confirm_close = true;
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                e if enabled => run.extend(self.overlay.handle(e, &self.menu, now)),
+                _ => {}
+            }
+        }
+        // Hotkeys report only the press; the release ends a press-hold-release.
+        if self.overlay.trigger_held() && !win::key_down(self.radial.vk()) {
+            run.extend(self.overlay.handle(win::Event::TriggerUp, &self.menu, now));
+        }
+        run.extend(self.overlay.show(ctx, &self.menu, self.lang));
+        for node in run {
+            if let Err(e) = node.action.run() {
+                self.notify(format!("{}: {e}", node.label), true);
+            }
+        }
+    }
+
+    fn menu_changed(&mut self) {
+        self.confirm_reset = false;
+        if let Err(e) = self.menu.save() {
+            self.notify(e.to_string(), true);
+        }
+    }
+
+    fn radial_tab(&mut self, ui: &mut egui::Ui) {
+        self.page_header(
+            ui,
+            self.t("Radial menu", "เมนูวงกลม"),
+            self.t(
+                "Press the knob to open a pie menu at the mouse pointer. Turn the knob or move the mouse to pick, press again to run it.",
+                "กดลูกบิดเพื่อเปิดเมนูวงกลมที่ตำแหน่งเมาส์ หมุนลูกบิดหรือขยับเมาส์เพื่อเลือก แล้วกดอีกครั้งเพื่อสั่งงาน",
+            ),
+        );
+        self.radial_settings_card(ui);
+        ui.add_space(16.0);
+        self.radial_editor_card(ui);
+    }
+
+    fn radial_settings_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        theme::card(ui, |ui| {
+            setting_row(
+                ui,
+                self.t("Radial menu", "เมนูวงกลม"),
+                self.t(
+                    "Closing the window keeps it running in the tray so the knob still works.",
+                    "เมื่อปิดหน้าต่าง โปรแกรมจะยังทำงานอยู่ที่ถาด (tray) เพื่อให้ลูกบิดใช้งานได้",
+                ),
+                |ui| {
+                    let mut on = self.radial.enabled;
+                    let options = [(true, lang.pick("On", "เปิด").to_string()), (false, lang.pick("Off", "ปิด").to_string())];
+                    if theme::segmented(ui, &mut on, &options) {
+                        self.radial.enabled = on;
+                    }
+                },
+            );
+            row_divider(ui);
+            setting_row(
+                ui,
+                self.t("Trigger key", "ปุ่มเรียกเมนู"),
+                self.t("The knob sends this key. No regular keyboard has it.", "ลูกบิดจะส่งปุ่มนี้ ซึ่งคีย์บอร์ดทั่วไปไม่มี"),
+                |ui| {
+                    egui::ComboBox::from_id_salt("trigger").width(90.0).selected_text(format!("F{}", self.radial.trigger)).show_ui(ui, |ui| {
+                        for n in 13..=24u8 {
+                            ui.selectable_value(&mut self.radial.trigger, n, format!("F{n}"));
+                        }
+                    });
+                },
+            );
+            row_divider(ui);
+
+            let knob = self.state().and_then(|s| Some((knob_press_id(&s.keys)?, s.keys.clone())));
+            let (hint, action) = match &knob {
+                None => (
+                    self.t(
+                        "Connect the KB1K to set up its knob. Any keyboard that can send the trigger key opens the menu too.",
+                        "เสียบ KB1K เพื่อตั้งค่าลูกบิด หรือใช้คีย์บอร์ดที่ส่งปุ่มเรียกเมนูได้ก็เปิดเมนูได้เช่นกัน",
+                    )
+                    .to_string(),
+                    None,
+                ),
+                Some((id, keys)) => {
+                    let f = keys.iter().find(|k| k.id == *id).map(|k| k.functions[0]).unwrap_or_default();
+                    if self.radial.is_trigger(&f) {
+                        let msg = self.t(
+                            "✓ Pressing the knob opens the menu (base layer). Turning it moves between items while it sends Volume up / down.",
+                            "✓ กดลูกบิดแล้วเปิดเมนู (เลเยอร์หลัก) หมุนลูกบิดเพื่อเลื่อนรายการได้เมื่อลูกบิดตั้งเป็นเพิ่ม/ลดเสียง",
+                        );
+                        (msg.to_string(), None)
+                    } else {
+                        let now = keymap::describe(&f, lang);
+                        (format!("{} {now}", self.t("Now it sends:", "ตอนนี้ส่ง:")), Some(*id))
+                    }
+                }
+            };
+            let mut assign = None;
+            setting_row(ui, self.t("Knob press", "กดลูกบิด"), &hint, |ui| {
+                if let Some(id) = action {
+                    if theme::primary_button(ui, self.t("Use for radial menu", "ใช้เปิดเมนูวงกลม"), self.radial.enabled).clicked() {
+                        assign = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = assign {
+                self.set_function(id, 0, self.radial.function());
+                if self.unsaved {
+                    let msg = self.t("Knob press set — press Save to device to keep it", "ตั้งค่าลูกบิดแล้ว — กดบันทึกลงอุปกรณ์เพื่อเก็บถาวร");
+                    self.notify(msg, false);
+                }
+            }
+        });
+    }
+
+    fn radial_editor_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        if let Some(e) = &self.menu_error {
+            let p = theme::palette(ui);
+            let msg = format!("{} {e}", self.t("Could not read the menu file, showing the default:", "อ่านไฟล์เมนูไม่ได้ จึงแสดงเมนูเริ่มต้น:"));
+            ui.label(RichText::new(msg).size(13.0).color(p.error));
+            ui.add_space(8.0);
+        }
+        theme::card(ui, |ui| {
+            let crumbs = self.breadcrumb(&self.preview.path);
+            editor_title(ui, self.t("Menu", "เมนู"), &crumbs);
+            theme::hint(ui, self.t(
+                "Click an item to edit it, double-click a submenu to open it, click the centre to go back.",
+                "คลิกรายการเพื่อแก้ไข ดับเบิลคลิกเมนูย่อยเพื่อเปิด คลิกตรงกลางเพื่อย้อนกลับ",
+            ));
+            ui.add_space(8.0);
+            self.menu_preview(ui);
+            ui.add_space(8.0);
+
+            let count = self.menu.level(&self.preview.path).len();
+            let mut added = None;
+            ui.horizontal(|ui| {
+                let room = count < radial::MAX_ITEMS;
+                if ui.add_enabled(room, egui::Button::new(self.t("+ Add item", "+ เพิ่มรายการ")).corner_radius(theme::PILL)).clicked() {
+                    added = Some(radial::Node { label: lang.pick_owned("New item", "รายการใหม่"), icon: "star".into(), action: default_action(1) });
+                }
+                if ui.add_enabled(room, egui::Button::new(self.t("+ Add submenu", "+ เพิ่มเมนูย่อย")).corner_radius(theme::PILL)).clicked() {
+                    added = Some(radial::Node { label: lang.pick_owned("New menu", "เมนูใหม่"), icon: "apps".into(), action: default_action(0) });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let reset = if self.confirm_reset { self.t("Click again to reset", "คลิกอีกครั้งเพื่อรีเซ็ต") } else { self.t("Reset to default", "คืนค่าเริ่มต้น") };
+                    if theme::ghost_button(ui, reset).clicked() {
+                        if self.confirm_reset {
+                            self.menu = MenuConfig::default_for(lang);
+                            self.menu_error = None;
+                            self.preview = Nav::default();
+                            self.preview_selected = None;
+                            self.menu_changed();
+                        } else {
+                            self.confirm_reset = true;
+                        }
+                    }
+                    if theme::ghost_button(ui, self.t("Open file", "เปิดไฟล์"))
+                        .on_hover_text(self.t("Edit the menu as JSON, then press Reload.", "แก้ไขเมนูเป็น JSON แล้วกดโหลดใหม่"))
+                        .clicked()
+                    {
+                        if let Some(path) = MenuConfig::path() {
+                            win::shell_open("notepad.exe", &format!("\"{}\"", path.display()));
+                        }
+                    }
+                    if theme::ghost_button(ui, self.t("Reload", "โหลดใหม่")).clicked() {
+                        (self.menu, self.menu_error) = MenuConfig::load(lang);
+                        self.preview = Nav::default();
+                        self.preview_selected = None;
+                    }
+                });
+            });
+            if let Some(node) = added {
+                let path = self.preview.path.clone();
+                if let Some(level) = self.menu.level_mut(&path) {
+                    let at = match self.preview_selected {
+                        Some(Target::Inner(i)) => i + 1,
+                        _ => level.len(),
+                    };
+                    level.insert(at, node);
+                    self.preview_selected = Some(Target::Inner(at));
+                    self.menu_changed();
+                }
+            }
+        });
+
+        if let Some(Target::Inner(i)) = self.preview_selected {
+            let mut path = self.preview.path.clone();
+            path.push(i);
+            if self.menu.node(&path).is_some() {
+                ui.add_space(16.0);
+                self.item_editor(ui, &path);
+            }
+        }
+    }
+
+    fn breadcrumb(&self, path: &[usize]) -> String {
+        let mut parts = vec![self.t("Top", "หน้าแรก").to_string()];
+        for depth in 1..=path.len() {
+            if let Some(n) = self.menu.node(&path[..depth]) {
+                parts.push(n.label.clone());
+            }
+        }
+        parts.join(" › ")
+    }
+
+    fn menu_preview(&mut self, ui: &mut egui::Ui) {
+        let g = radial::Geometry::default();
+        let width = ui.available_width();
+        let scale = (width / (2.0 * (g.extent() + 16.0))).min(1.0);
+        let height = 2.0 * (g.extent() + 16.0) * scale;
+        let (resp, painter) = ui.allocate_painter(Vec2::new(width, height), Sense::click());
+        painter.rect_filled(resp.rect, theme::KEY_RADIUS, radial::colors::BACKDROP);
+        let center = resp.rect.center();
+        let items = self.menu.level(&self.preview.path);
+        // Unlike the overlay, nothing is hovered outside the rings here.
+        let hover = resp
+            .hover_pos()
+            .filter(|p| (*p - center).length() / scale <= g.extent())
+            .and_then(|p| radial::hit_test(&g, items, (p - center) / scale, self.preview.highlight));
+        self.preview.highlight = hover.or(self.preview_selected);
+        if hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let now = ui.input(|i| i.time);
+        let view = radial::View {
+            menu: &self.menu,
+            nav: &self.preview,
+            center,
+            scale,
+            open: 1.0,
+            time: now,
+            animate: win::animations_enabled(),
+            lang: self.lang,
+            selected: self.preview_selected,
+            id: egui::Id::unique("preview"),
+        };
+        radial::paint(ui.ctx(), &painter, &view);
+
+        let Some(target) = hover else { return };
+        if resp.double_clicked() && matches!(target, Target::Inner(_)) {
+            if self.preview.activate(&self.menu, Some(target), now) == radial::Outcome::Entered {
+                self.preview_selected = None;
+            }
+        } else if resp.clicked() {
+            match target {
+                Target::Hub => {
+                    self.preview.back(now);
+                    self.preview_selected = self.preview.highlight;
+                }
+                Target::Inner(_) => self.preview_selected = Some(target),
+                // A child in the outer ring: step into its menu and select it.
+                Target::Outer(p, j) => {
+                    self.preview.path.push(p);
+                    self.preview.level_changed = Some((now, true));
+                    self.preview_selected = Some(Target::Inner(j));
+                }
+            }
+        }
+    }
+
+    fn item_editor(&mut self, ui: &mut egui::Ui, path: &[usize]) {
+        let lang = self.lang;
+        let Some(original) = self.menu.node(path).cloned() else { return };
+        let mut node = original.clone();
+        let (index, parent) = path.split_last().unwrap();
+        let siblings = self.menu.level(parent).len();
+        // -1 / 1 move, 0 delete.
+        let mut op: Option<i32> = None;
+        let mut test = false;
+
+        theme::card(ui, |ui| {
+            let p = theme::palette(ui);
+            editor_title(ui, self.t("Item", "รายการ"), &self.breadcrumb(path));
+            egui::Grid::new("radial_item").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label(self.t("Name", "ชื่อ"));
+                ui.add(text_input(&mut node.label).char_limit(40));
+                ui.end_row();
+
+                ui.label(self.t("Icon", "ไอคอน"));
+                icon_picker(ui, &mut node.icon, lang);
+                ui.end_row();
+
+                ui.label(self.t("Action", "การทำงาน"));
+                let kind = action_kind(&node.action);
+                // A submenu with items can't change type without losing them.
+                let locked = !node.action.children().is_empty();
+                let (en, th) = ACTION_KINDS[kind];
+                egui::ComboBox::from_id_salt("radial_kind").width(240.0).selected_text(lang.pick(en, th)).show_ui(ui, |ui| {
+                    for (k, (en, th)) in ACTION_KINDS.iter().enumerate() {
+                        let enabled = !locked || k == kind;
+                        if ui.add_enabled(enabled, egui::Button::selectable(k == kind, lang.pick(en, th))).clicked() && k != kind {
+                            node.action = default_action(k);
+                        }
+                    }
+                });
+                ui.end_row();
+
+                match &mut node.action {
+                    radial::Action::Menu { items } => {
+                        ui.label("");
+                        let msg = format!(
+                            "{} {}",
+                            items.len(),
+                            lang.pick("items. Double-click it in the preview to edit them.", "รายการ ดับเบิลคลิกในภาพตัวอย่างเพื่อแก้ไขรายการข้างใน")
+                        );
+                        theme::hint(ui, &msg);
+                        ui.end_row();
+                    }
+                    radial::Action::Open { target, args } => {
+                        ui.label(self.t("Target", "เป้าหมาย"));
+                        ui.vertical(|ui| {
+                            ui.add(text_input(target).hint_text("app.exe  ·  https://…  ·  shell:Downloads"));
+                            ui.horizontal(|ui| {
+                                if theme::outline_button(ui, self.t("Choose file…", "เลือกไฟล์…")).clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().pick_file() {
+                                        *target = f.display().to_string();
+                                    }
+                                }
+                                if theme::outline_button(ui, self.t("Choose folder…", "เลือกโฟลเดอร์…")).clicked() {
+                                    if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                                        *target = f.display().to_string();
+                                    }
+                                }
+                                if theme::ghost_button(ui, self.t("Test", "ทดสอบ")).clicked() {
+                                    test = true;
+                                }
+                            });
+                        });
+                        ui.end_row();
+                        ui.label(self.t("Arguments", "อาร์กิวเมนต์"));
+                        ui.add(text_input(args).hint_text(lang.pick("Optional", "ไม่บังคับ")));
+                        ui.end_row();
+                    }
+                    radial::Action::Keys { keys } => {
+                        ui.label(self.t("Shortcut", "คีย์ลัด"));
+                        ui.vertical(|ui| {
+                            ui.add(text_input(keys).hint_text("Ctrl+Shift+S"));
+                            match radial::parse_keys(keys) {
+                                Ok(vks) => theme::hint(ui, &format!("✓ {}", radial::keys_label(&vks))),
+                                Err(_) if keys.trim().is_empty() => theme::hint(ui, lang.pick(
+                                    "Join keys with +: Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
+                                    "เชื่อมปุ่มด้วย + เช่น Ctrl, Shift, Alt, Win, A–Z, 0–9, F1–F24, Left, Enter, Tab, MediaPlayPause, VolumeUp…",
+                                )),
+                                Err(e) => {
+                                    ui.label(RichText::new(e).size(13.0).color(p.error));
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    radial::Action::Text { text } => {
+                        ui.label(self.t("Text", "ข้อความ"));
+                        ui.vertical(|ui| {
+                            let edit = egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY);
+                            ui.add(edit.margin(egui::Margin::symmetric(14, 8)));
+                            theme::hint(ui, lang.pick("Typed into the app you are using. Thai and emoji work.", "พิมพ์ลงในแอปที่ใช้งานอยู่ รองรับภาษาไทยและอีโมจิ"));
+                        });
+                        ui.end_row();
+                    }
+                    radial::Action::Lock => {}
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(*index > 0, egui::Button::new(self.t("◀ Move", "◀ ย้าย")).corner_radius(theme::PILL)).clicked() {
+                    op = Some(-1);
+                }
+                if ui.add_enabled(index + 1 < siblings, egui::Button::new(self.t("Move ▶", "ย้าย ▶")).corner_radius(theme::PILL)).clicked() {
+                    op = Some(1);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = RichText::new(self.t("Delete", "ลบ")).color(p.error);
+                    if ui.add(egui::Button::new(label).frame_when_inactive(false).corner_radius(theme::PILL)).clicked() {
+                        op = Some(0);
+                    }
+                });
+            });
+        });
+
+        if test {
+            if let Err(e) = node.action.run() {
+                self.notify(e, true);
+            }
+        }
+        if node != original {
+            if let Some(slot) = self.menu.node_mut(path) {
+                *slot = node;
+            }
+            self.menu_changed();
+        }
+        if let Some(op) = op {
+            let Some(level) = self.menu.level_mut(parent) else { return };
+            let i = *index;
+            if op == 0 {
+                level.remove(i);
+                self.preview_selected = None;
+            } else {
+                let j = (i as i32 + op) as usize;
+                level.swap(i, j);
+                self.preview_selected = Some(Target::Inner(j));
+            }
+            self.menu_changed();
+        }
+    }
+}
+
+/// Drop-down with a grid of icons; shows the current icon and its name.
+fn icon_picker(ui: &mut egui::Ui, icon: &mut String, lang: Lang) {
+    let p = theme::palette(ui);
+    let none = lang.pick("None (label only)", "ไม่มี (แสดงชื่ออย่างเดียว)");
+    let format = |font: FontId| egui::TextFormat { font_id: font, color: p.foreground, valign: egui::Align::Center, ..Default::default() };
+    let mut job = egui::text::LayoutJob::default();
+    match radial::icon_glyph(icon) {
+        Some(g) => {
+            job.append(&g.to_string(), 0.0, format(radial::icon_font(15.0)));
+            job.append(icon, 8.0, format(FontId::proportional(14.0)));
+        }
+        None => job.append(none, 0.0, format(FontId::proportional(14.0))),
+    }
+    egui::ComboBox::from_id_salt("radial_icon").width(240.0).selected_text(job).show_ui(ui, |ui| {
+        ui.set_width(300.0);
+        if ui.selectable_label(icon.is_empty(), none).clicked() {
+            icon.clear();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for (name, glyph) in radial::ICONS {
+                let text = RichText::new(glyph.to_string()).font(radial::icon_font(17.0));
+                let button = egui::Button::selectable(*icon == *name, text).min_size(Vec2::splat(34.0));
+                if ui.add(button).on_hover_text(*name).clicked() {
+                    *icon = name.to_string();
+                }
+            }
+        });
+    });
 }
